@@ -27,7 +27,21 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <fcntl.h>
+#ifdef _MSC_VER
+#include <io.h>
+#include <malloc.h>
+#include <stdint.h>
+#ifndef _SSIZE_T_DEFINED
+#define _SSIZE_T_DEFINED
+typedef intptr_t ssize_t;
+#endif
+#define fseeko _fseeki64
+#define ftello _ftelli64
+#define alloca _alloca
+#define strtok_r strtok_s
+#else
 #include <unistd.h>
+#endif
 #include <ctype.h>
 #include <string.h>
 #include <locale.h>
@@ -66,7 +80,11 @@
 
 // This attribute is not supported by all compilers:
 // M$VC see http://stackoverflow.com/questions/1113409/attribute-constructor-equivalent-in-vc
+#ifdef _MSC_VER
+#define MDB_DEPRECATED(type, funcname) __declspec(deprecated) type funcname
+#else
 #define MDB_DEPRECATED(type, funcname) type __attribute__((deprecated)) funcname
+#endif
 
 #ifdef __MINGW32__
   #include <stdlib.h>

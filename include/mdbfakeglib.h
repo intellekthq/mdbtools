@@ -24,7 +24,12 @@
 #include <time.h>
 #include <locale.h>
 #include <inttypes.h>
+#ifdef _MSC_VER
+#include <stdlib.h>
+#include <string.h>
+#else
 #include <strings.h>
+#endif
 
 typedef uint16_t guint16;
 typedef uint32_t guint32;
@@ -114,7 +119,11 @@ typedef struct GOptionContext {
 
 #define g_return_val_if_fail(a, b) if (!a) { return b; }
 
+#ifdef _MSC_VER
+#define g_ascii_strcasecmp _stricmp
+#else
 #define g_ascii_strcasecmp strcasecmp
+#endif
 #define g_malloc0(len) calloc(1, len)
 #define g_malloc malloc
 #define g_free free
@@ -129,7 +138,11 @@ typedef struct GOptionContext {
 #define TRUE 1
 #define FALSE 0
 
+#ifdef _MSC_VER
+#define GUINT32_SWAP_LE_BE(l) _byteswap_ulong((uint32_t)(l))
+#else
 #define GUINT32_SWAP_LE_BE(l) __builtin_bswap32((uint32_t)(l))
+#endif
 
 #ifndef MIN
 #define MIN(a, b) (((a) < (b)) ? (a) : (b))

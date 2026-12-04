@@ -68,6 +68,17 @@ MdbFormatConstants MdbJet3Constants = {
 
 static ssize_t _mdb_read_pg(MdbHandle *mdb, void *pg_buf, unsigned long pg);
 
+static int mdb_file_exists(const char *path)
+{
+#ifdef _MSC_VER
+	struct __stat64 status;
+	return _stat64(path, &status) == 0;
+#else
+	struct stat status;
+	return stat(path, &status) == 0;
+#endif
+}
+
 /**
  * mdb_find_file:
  * @filename: path to MDB (database) file
@@ -81,12 +92,11 @@ static ssize_t _mdb_read_pg(MdbHandle *mdb, void *pg_buf, unsigned long pg);
 
 static char *mdb_find_file(const char *file_name)
 {
-	struct stat status;
 	gchar *mdbpath, **dir, *tmpfname;
 	unsigned int i = 0;
 
 	/* try the provided file name first */
-	if (!stat(file_name, &status)) {
+	if (mdb_file_exists(file_name)) {
 		char *result;
 		result = g_strdup(file_name);
 		if (!result)
@@ -103,7 +113,7 @@ static char *mdb_find_file(const char *file_name)
 	while (dir[i]) {
 		if (!strlen(dir[i])) continue;
 		tmpfname = g_strconcat(dir[i++], "/", file_name, NULL);
-		if (!stat(tmpfname, &status)) {
+		if (mdb_file_exists(tmpfname)) {
 			g_strfreev(dir);
 			return tmpfname;
 		}
@@ -391,7 +401,7 @@ ssize_t mdb_read_alt_pg(MdbHandle *mdb, unsigned long pg)
 static ssize_t _mdb_read_pg(MdbHandle *mdb, void *pg_buf, unsigned long pg)
 {
 	ssize_t len;
-	off_t offset = pg * mdb->fmt->pg_size;
+	int64_t offset = (int64_t)pg * mdb->fmt->pg_size;
 	if (mdb->read_error != MDB_READ_OK)
 		return 0;
 
@@ -415,7 +425,7 @@ static ssize_t _mdb_read_pg(MdbHandle *mdb, void *pg_buf, unsigned long pg)
         mdb_set_read_error(mdb, MDB_READ_IO_ERROR, pg, "Cannot seek to the end of the file");
         return 0;
     }
-    off_t file_size = ftello(mdb->f->stream);
+    int64_t file_size = ftello(mdb->f->stream);
     if (file_size < 0 || offset < 0 || offset > file_size ||
             file_size - offset < mdb->fmt->pg_size) {
         mdb_set_read_error(mdb, MDB_READ_IO_ERROR, pg, "Page extends past the end of the file");

@@ -25,7 +25,9 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#ifndef MDB_NO_GOPTION
 #include <getopt.h>
+#endif
 #include <errno.h>
 #include <wctype.h>
 #ifdef HAVE_ICONV
@@ -495,6 +497,7 @@ void g_list_free(GList *list) {
 
 /* GOption */
 
+#ifndef MDB_NO_GOPTION
 void g_option_context_add_main_entries (GOptionContext *context,
         const GOptionEntry *entries,
         const gchar *translation_domain) {
@@ -653,3 +656,4 @@ gboolean g_option_context_parse(GOptionContext *context,
 void g_option_context_free(GOptionContext *context) {
     free(context);
 }
+#endif

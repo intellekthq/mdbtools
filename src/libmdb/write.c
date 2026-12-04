@@ -76,7 +76,7 @@ ssize_t
 mdb_write_pg(MdbHandle *mdb, unsigned long pg)
 {
 	ssize_t len;
-	off_t offset = pg * mdb->fmt->pg_size;
+	int64_t offset = (int64_t)pg * mdb->fmt->pg_size;
 	unsigned char *buf = mdb->pg_buf;
 
     fseeko(mdb->f->stream, 0, SEEK_END);
