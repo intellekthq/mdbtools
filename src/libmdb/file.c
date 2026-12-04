@@ -353,6 +353,8 @@ MdbHandle *mdb_clone_handle(MdbHandle *mdb)
 ssize_t mdb_read_pg(MdbHandle *mdb, unsigned long pg)
 {
 	ssize_t len;
+	if (mdb->read_error != MDB_READ_OK)
+		return 0;
 
 	if (pg && mdb->cur_pg == pg) return mdb->fmt->pg_size;
 
@@ -371,28 +373,31 @@ static ssize_t _mdb_read_pg(MdbHandle *mdb, void *pg_buf, unsigned long pg)
 {
 	ssize_t len;
 	off_t offset = pg * mdb->fmt->pg_size;
+	if (mdb->read_error != MDB_READ_OK)
+		return 0;
 
     if (fseeko(mdb->f->stream, 0, SEEK_END) == -1) {
-        fprintf(stderr, "Unable to seek to end of file\n");
+        mdb_set_read_error(mdb, MDB_READ_IO_ERROR, pg, "Cannot seek to the end of the file");
         return 0;
     }
-    if (ftello(mdb->f->stream) < offset) { 
-        fprintf(stderr,"offset %" PRIu64 " is beyond EOF\n",(uint64_t)offset);
+    off_t file_size = ftello(mdb->f->stream);
+    if (file_size < 0 || offset < 0 || offset > file_size ||
+            file_size - offset < mdb->fmt->pg_size) {
+        mdb_set_read_error(mdb, MDB_READ_IO_ERROR, pg, "Page extends past the end of the file");
         return 0;
     }
 	if (mdb->stats && mdb->stats->collect) 
 		mdb->stats->pg_reads++;
 
 	if (fseeko(mdb->f->stream, offset, SEEK_SET) == -1) {
-        fprintf(stderr, "Unable to seek to page %lu\n", pg);
+        mdb_set_read_error(mdb, MDB_READ_IO_ERROR, pg, "Cannot seek to the page");
         return 0;
     }
 	len = fread(pg_buf, 1, mdb->fmt->pg_size, mdb->f->stream);
-	if (ferror(mdb->f->stream)) {
-		perror("read");
+	if (ferror(mdb->f->stream) || len != mdb->fmt->pg_size) {
+		mdb_set_read_error(mdb, MDB_READ_IO_ERROR, pg, "Cannot read the complete page");
 		return 0;
 	}
-    memset(pg_buf + len, 0, mdb->fmt->pg_size - len);
 	/*
 	 * unencrypt the page if necessary.
 	 * it might make sense to cache the unencrypted data blocks?
@@ -407,6 +412,15 @@ static ssize_t _mdb_read_pg(MdbHandle *mdb, void *pg_buf, unsigned long pg)
 	}
 
 	return mdb->fmt->pg_size;
+}
+void mdb_set_read_error(MdbHandle *mdb, MdbReadError error,
+                       unsigned long page, const char *message)
+{
+	if (mdb->read_error != MDB_READ_OK)
+		return;
+	mdb->read_error = error;
+	mdb->error_page = page;
+	snprintf(mdb->error_message, sizeof(mdb->error_message), "%s", message);
 }
 void mdb_swap_pgbuf(MdbHandle *mdb)
 {

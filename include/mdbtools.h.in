@@ -304,8 +304,17 @@ typedef struct {
 	guint16		col_prec_offset;
 } MdbFormatConstants; 
 
+typedef enum {
+    MDB_READ_OK = 0,
+    MDB_READ_IO_ERROR,
+    MDB_READ_FORMAT_ERROR
+} MdbReadError;
+
 typedef struct {
 	MdbFile       *f;
+	MdbReadError read_error;
+	unsigned long error_page;
+	char error_message[256];
 	guint32       cur_pg;
 	guint16       row_num;
 	unsigned int  cur_pos;
@@ -509,6 +518,8 @@ const char *mdb_get_version(void);
 
 /* file.c */
 ssize_t mdb_read_pg(MdbHandle *mdb, unsigned long pg);
+void mdb_set_read_error(MdbHandle *mdb, MdbReadError error,
+                       unsigned long page, const char *message);
 ssize_t mdb_read_alt_pg(MdbHandle *mdb, unsigned long pg);
 unsigned char mdb_get_byte(void *buf, int offset);
 int    mdb_get_int16(void *buf, int offset);

@@ -25,6 +25,7 @@ mdb_map_find_next0(MdbHandle *mdb, unsigned char *map, unsigned int map_sz, guin
 	unsigned char *usage_bitmap;
 
 	if (map_sz < 5) {
+		mdb_set_read_error(mdb, MDB_READ_FORMAT_ERROR, mdb->cur_pg, "Usage map is too short");
 		return 0;
 	}
 
@@ -64,12 +65,17 @@ mdb_map_find_next1(MdbHandle *mdb, unsigned char *map, unsigned int map_sz, guin
 		guint32 i, map_pg;
 
 		if (!(map_pg = mdb_get_int32(map, (map_ind*4)+1))) {
+			offset = 0;
 			continue;
 		}
 		if(mdb_read_alt_pg(mdb, map_pg) != mdb->fmt->pg_size) {
 			fprintf(stderr, "Oops! didn't get a full page at %d\n", map_pg);
 			return -1;
 		} 
+		if (mdb->alt_pg_buf[0] != MDB_PAGE_MAP) {
+			mdb_set_read_error(mdb, MDB_READ_FORMAT_ERROR, map_pg, "Invalid usage map page type");
+			return -1;
+		}
 
 		usage_bitmap = mdb->alt_pg_buf + 4;
 		for (i=offset; i<usage_bitlen; i++) {
@@ -88,13 +94,19 @@ mdb_map_find_next1(MdbHandle *mdb, unsigned char *map, unsigned int map_sz, guin
 gint32
 mdb_map_find_next(MdbHandle *mdb, unsigned char *map, unsigned int map_sz, guint32 start_pg)
 {
+	if (mdb->read_error != MDB_READ_OK)
+		return -1;
+	if (!map || !map_sz || (map[0] == 1 && (map_sz - 1) % 4)) {
+		mdb_set_read_error(mdb, MDB_READ_FORMAT_ERROR, mdb->cur_pg, "Invalid usage map size");
+		return -1;
+	}
 	if (map[0] == 0) {
 		return mdb_map_find_next0(mdb, map, map_sz, start_pg);
 	} else if (map[0] == 1) {
 		return mdb_map_find_next1(mdb, map, map_sz, start_pg);
 	}
 
-	fprintf(stderr, "Warning: unrecognized usage map type: %d\n", map[0]);
+	mdb_set_read_error(mdb, MDB_READ_FORMAT_ERROR, mdb->cur_pg, "Unsupported usage map type");
 	return -1;
 }
 gint32

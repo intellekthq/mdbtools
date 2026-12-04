@@ -132,7 +132,7 @@ mdb_crack_row4(MdbHandle *mdb, unsigned int row_start, unsigned int row_end,
 {
 	unsigned int i;
 
-	if (bitmask_sz + 3 + row_var_cols*2 + 2 > row_end)
+	if (bitmask_sz + 3 + row_var_cols*2 + 2 > row_end - row_start + 1)
 		return 0;
 
 	for (i=0; i<row_var_cols+1; i++) {
@@ -157,7 +157,7 @@ mdb_crack_row3(MdbHandle *mdb, unsigned int row_start, unsigned int row_end,
 	if ((col_ptr-row_start-row_var_cols)/256 < num_jumps)
 		num_jumps--;
 
-	if (bitmask_sz + num_jumps + 1 > row_end)
+	if (bitmask_sz + num_jumps + 1 + row_var_cols + 1 > row_len)
 		return 0;
 
 	if (col_ptr >= (size_t)mdb->fmt->pg_size || col_ptr < row_var_cols)
@@ -223,7 +223,7 @@ mdb_crack_row(MdbTableDef *table, int row_start, size_t row_size, MdbField *fiel
 	}
 
 	bitmask_sz = (row_cols + 7) / 8;
-    if (bitmask_sz + !IS_JET3(mdb) >= row_end) {
+    if (bitmask_sz + col_count_size > row_size) {
         fprintf(stderr, "warning: Invalid page buffer detected in mdb_crack_row.\n");
         return -1;
     }
@@ -232,9 +232,13 @@ mdb_crack_row(MdbTableDef *table, int row_start, size_t row_size, MdbField *fiel
 
 	/* read table of variable column locations */
 	if (table->num_var_cols > 0) {
+		if (bitmask_sz + 2 * col_count_size > row_size)
+			return -1;
 		row_var_cols = IS_JET3(mdb) ?
 			mdb_get_byte(pg_buf, row_end - bitmask_sz) :
 			mdb_get_int16(pg_buf, row_end - bitmask_sz - 1);
+		if (row_var_cols > row_cols)
+			return -1;
 		var_col_offsets = g_malloc((row_var_cols+1)*sizeof(int));
         int success = 0;
 		if (IS_JET3(mdb)) {
@@ -269,7 +273,8 @@ mdb_crack_row(MdbTableDef *table, int row_start, size_t row_size, MdbField *fiel
 		byte_num = col->col_num / 8;
 		bit_num = col->col_num % 8;
 		/* logic on nulls is reverse, 1 is not null, 0 is null */
-		fields[i].is_null = nullmask[byte_num] & (1 << bit_num) ? 0 : 1;
+		fields[i].is_null = byte_num < bitmask_sz &&
+			nullmask[byte_num] & (1 << bit_num) ? 0 : 1;
 
 		if ((fields[i].is_fixed)
 		 && (fixed_cols_found < row_fixed_cols)) {

@@ -155,9 +155,12 @@ int mdb_find_pg_row(MdbHandle *mdb, int pg_row, void **buf, int *off, size_t *le
 
 	if (mdb_read_alt_pg(mdb, pg) != mdb->fmt->pg_size)
 		return -1;
+	guint32 previous_pg = mdb->cur_pg;
 	mdb_swap_pgbuf(mdb);
+	mdb->cur_pg = pg;
 	result = mdb_find_row(mdb, row, off, len);
 	mdb_swap_pgbuf(mdb);
+	mdb->cur_pg = previous_pg;
     *off &= OFFSET_MASK;
 	*buf = mdb->alt_pg_buf;
 	return result;
@@ -167,18 +170,25 @@ int mdb_find_row(MdbHandle *mdb, int row, int *start, size_t *len)
 {
 	int rco = mdb->fmt->row_count_offset;
 	int next_start;
+	int rows = mdb_get_int16(mdb->pg_buf, rco);
 
-	if (row > 1000) return -1;
+	if (row < 0 || row >= rows || rco + 2 + rows * 2 > mdb->fmt->pg_size) {
+		mdb_set_read_error(mdb, MDB_READ_FORMAT_ERROR, mdb->cur_pg, "Invalid row directory");
+		return -1;
+	}
 
 	*start = mdb_get_int16(mdb->pg_buf, rco + 2 + row*2);
 	next_start = (row == 0) ? mdb->fmt->pg_size :
 		mdb_get_int16(mdb->pg_buf, rco + row*2) & OFFSET_MASK;
 	*len = next_start - (*start & OFFSET_MASK);
 
-	if ((*start & OFFSET_MASK) >= mdb->fmt->pg_size ||
+	if ((*start & OFFSET_MASK) < rco + 2 + rows * 2 ||
+			(*start & OFFSET_MASK) > mdb->fmt->pg_size ||
 			(*start & OFFSET_MASK) > next_start ||
-			next_start > mdb->fmt->pg_size)
+			next_start > mdb->fmt->pg_size) {
+		mdb_set_read_error(mdb, MDB_READ_FORMAT_ERROR, mdb->cur_pg, "Invalid row bounds");
 		return -1;
+	}
 
 	return 0;
 }
@@ -355,17 +365,14 @@ int mdb_read_row(MdbTableDef *table, unsigned int row)
 	size_t row_size = 0;
 	int delflag, lookupflag;
 
-	if (table->num_cols == 0 || !table->columns)
+	if (mdb->read_error != MDB_READ_OK)
 		return 0;
-
-	if (mdb_find_row(mdb, row, &row_start, &row_size) == -1 || row_size == 0) {
-		/* Emitting a warning here isn't especially helpful. The row metadata
-		 * could be bogus for a number of reasons, so just skip to the next one
-		 * without comment. */
-		// fprintf(stderr, "warning: mdb_find_row failed.\n");
-		// fprintf(stderr, "warning: row_size = 0.\n");
+	if (table->num_cols == 0 || !table->columns) {
+		mdb_set_read_error(mdb, MDB_READ_FORMAT_ERROR, mdb->cur_pg, "Table has no columns");
 		return 0;
 	}
+	if (mdb_find_row(mdb, row, &row_start, &row_size) == -1)
+		return 0;
 
 	/* See HACKING.md: 0x8000 marks a deleted row and 0x4000 marks a
 	 * "lookup" slot holding a 4-byte pointer to the row's actual location
@@ -395,10 +402,12 @@ int mdb_read_row(MdbTableDef *table, unsigned int row)
 		size_t len;
 		guint32 pg_row;
 
-		if (row_size < 4)
+		if (row_size < 4) {
+			mdb_set_read_error(mdb, MDB_READ_FORMAT_ERROR, mdb->cur_pg, "Overflow row pointer is too short");
 			return 0;
+		}
 		pg_row = mdb_get_int32(mdb->pg_buf, row_start);
-		if (mdb_find_pg_row(mdb, pg_row, &buf, &off, &len) == -1 || len == 0)
+		if (mdb_find_pg_row(mdb, pg_row, &buf, &off, &len) == -1)
 			return 0;
 		/* Make the overflow page the current page: bound values refer
 		 * to offsets within it, and memo/OLE data is read from it after
@@ -419,10 +428,25 @@ static int mdb_read_row_at(MdbTableDef *table, int row_start, size_t row_size)
 	MdbField *fields;
 	int num_fields;
 
-	fields = malloc(sizeof(MdbField) * table->num_cols);
+	if (row_start < 0 || row_size < (IS_JET3(mdb) ? 1 : 2) ||
+			row_size > (size_t)mdb->fmt->pg_size ||
+			(size_t)row_start > mdb->fmt->pg_size - row_size) {
+		mdb_set_read_error(mdb, MDB_READ_FORMAT_ERROR, mdb->cur_pg, "Invalid row size");
+		return 0;
+	}
+	fields = calloc(table->num_cols, sizeof(MdbField));
+	if (!fields) {
+		mdb_set_read_error(mdb, MDB_READ_IO_ERROR, mdb->cur_pg, "Cannot allocate row fields");
+		return 0;
+	}
 
 	num_fields = mdb_crack_row(table, row_start, row_size, fields);
-	if (num_fields < 0 || !mdb_test_sargs(table, fields, num_fields)) {
+	if (num_fields < 0) {
+		mdb_set_read_error(mdb, MDB_READ_FORMAT_ERROR, mdb->cur_pg, "Invalid row fields");
+		free(fields);
+		return 0;
+	}
+	if (!mdb_test_sargs(table, fields, num_fields)) {
 		free(fields);
 		return 0;
 	}
@@ -439,6 +463,11 @@ static int mdb_read_row_at(MdbTableDef *table, int row_start, size_t row_size)
 	/* use num_cols instead of num_fields -- bsb 03/04/02 */
 	for (i = 0; i < table->num_cols; i++) {
 		col = g_ptr_array_index(table->columns,fields[i].colnum);
+		if (!fields[i].is_null && fields[i].siz < mdb_fixed_value_size(col->col_type)) {
+			mdb_set_read_error(mdb, MDB_READ_FORMAT_ERROR, mdb->cur_pg, "Fixed-width column value is too short");
+			free(fields);
+			return 0;
+		}
 		_mdb_attempt_bind(mdb, col, fields[i].is_null,
 			fields[i].start, fields[i].siz);
 	}
@@ -477,42 +506,26 @@ int mdb_read_next_dpg(MdbTableDef *table)
 	MdbHandle *mdb = entry->mdb;
 	int next_pg;
 
-#ifndef SLOW_READ
-	while (1) {
-		next_pg = mdb_map_find_next(mdb, table->usage_map,
-			table->map_sz, table->cur_phys_pg);
-		if (next_pg < 0)
-			break; /* unknow map type: goto fallback */
-		if (!next_pg)
-			return 0;
-		if ((guint32)next_pg == table->cur_phys_pg)
-			return 0; /* Infinite loop */
-
-		if (!mdb_read_pg(mdb, next_pg)) {
-			fprintf(stderr, "error: reading page %d failed.\n", next_pg);
-			return 0;
-		}
-
-		table->cur_phys_pg = next_pg;
-		if (mdb->pg_buf[0]==MDB_PAGE_DATA && mdb_get_int32(mdb->pg_buf, 4)==(long)entry->table_pg)
-			return table->cur_phys_pg;
-
-		/* On rare occasion, mdb_map_find_next will return a wrong page */
-		/* Found in a big file, over 4,000,000 records */
-		fprintf(stderr,
-			"warning: page %d from map doesn't match: Type=%d, buf[4..7]=%ld Expected table_pg=%ld\n",
-			next_pg, mdb->pg_buf[0], mdb_get_int32(mdb->pg_buf, 4), entry->table_pg);
+	if (mdb->read_error != MDB_READ_OK)
+		return 0;
+	next_pg = mdb_map_find_next(mdb, table->usage_map,
+		table->map_sz, table->cur_phys_pg);
+	if (next_pg < 0)
+		mdb_set_read_error(mdb, MDB_READ_FORMAT_ERROR, mdb->cur_pg, "Invalid page number in the usage map");
+	if (next_pg <= 0)
+		return 0;
+	if ((guint32)next_pg <= table->cur_phys_pg) {
+		mdb_set_read_error(mdb, MDB_READ_FORMAT_ERROR, next_pg, "Usage map does not advance");
+		return 0;
 	}
-	fprintf(stderr, "Warning: defaulting to brute force read\n");
-#endif 
-	/* can't do a fast read, go back to the old way */
-	do {
-		/* page 0 is the database header so it is never a data page;
-		 * cur_phys_pg must end up as the page now in the buffer */
-		if (!mdb_read_pg(mdb, ++table->cur_phys_pg))
-			return 0;
-	} while (mdb->pg_buf[0]!=MDB_PAGE_DATA || mdb_get_int32(mdb->pg_buf, 4)!=(long)entry->table_pg);
-	/* fprintf(stderr,"returning new page %ld\n", table->cur_phys_pg); */
+	if (!mdb_read_pg(mdb, next_pg))
+		return 0;
+	if (mdb->pg_buf[0] != MDB_PAGE_DATA ||
+			mdb_get_int32(mdb->pg_buf, 4) != (long)entry->table_pg) {
+		mdb_set_read_error(mdb, MDB_READ_FORMAT_ERROR, next_pg, "Usage map page does not belong to the table");
+		return 0;
+	}
+	table->cur_phys_pg = next_pg;
 	return table->cur_phys_pg;
 }
 int mdb_rewind_table(MdbTableDef *table)
@@ -531,6 +544,8 @@ mdb_fetch_row(MdbTableDef *table)
 	unsigned int rows;
 	int rc;
 	guint32 pg;
+	if (mdb->read_error != MDB_READ_OK)
+		return 0;
 
 	/* initialize */
 	if (!table->cur_pg_num) {
@@ -583,17 +598,20 @@ mdb_fetch_row(MdbTableDef *table)
 			rows = mdb_get_int16(mdb->pg_buf,fmt->row_count_offset);
 
 			/* if at end of page, find a new data page */
-			if (table->cur_row >= rows) {
+			while (table->cur_row >= rows) {
 				table->cur_row=0;
 	
 				if (!mdb_read_next_dpg(table)) {
 					return 0;
 				}
+				rows = mdb_get_int16(mdb->pg_buf,fmt->row_count_offset);
 			}
 		}
 
 		/* printf("page %d row %d\n",table->cur_phys_pg, table->cur_row); */
 		rc = mdb_read_row(table, table->cur_row);
+		if (mdb->read_error != MDB_READ_OK)
+			return 0;
 		table->cur_row++;
 	} while (!rc);
 
