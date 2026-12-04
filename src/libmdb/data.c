@@ -814,34 +814,86 @@ mdb_ole_read(MdbHandle *mdb, MdbColumn *col, void *ole_ptr, size_t chunk_size)
 void*
 mdb_ole_read_full(MdbHandle *mdb, MdbColumn *col, size_t *size)
 {
-	char ole_ptr[MDB_MEMO_OVERHEAD];
-	char *result = malloc(OLE_BUFFER_SIZE);
-	size_t result_buffer_size = OLE_BUFFER_SIZE;
-	size_t len, pos, ole_len;
-
-	memcpy(ole_ptr, col->bind_ptr, MDB_MEMO_OVERHEAD);
-	/* Stop at the declared length so that an LVAL chain pointing
-	 * back to itself can't grow the buffer forever */
-	ole_len = mdb_get_int32(ole_ptr, 0) & 0x3fffffff;
-
-	/* col->bind_ptr is, by convention, mdb->bind_size bytes long */
-	len = mdb_ole_read(mdb, col, ole_ptr, mdb->bind_size);
-	memcpy(result, col->bind_ptr, len);
-	pos = len;
-	while (pos < ole_len && (len = mdb_ole_read_next(mdb, col, ole_ptr))) {
-		if (pos+len >= result_buffer_size) {
-			result_buffer_size += OLE_BUFFER_SIZE;
-			if ((result = reallocf(result, result_buffer_size)) == NULL) {
-				fprintf(stderr, "Out of memory while reading OLE object\n");
-				return NULL;
-			}
-		}
-		memcpy(result + pos, col->bind_ptr, len);
-		pos += len;
+	unsigned long source_page = mdb->cur_pg;
+	const char *error = NULL;
+	char *result = NULL;
+	if (size) *size = 0;
+	if (col->cur_value_len < MDB_MEMO_OVERHEAD) {
+		error = "Catalog long-value header is too short";
+		goto fail;
 	}
-	if (size)
-		*size = pos;
+	unsigned char *header = mdb->pg_buf + col->cur_value_start;
+	guint32 raw_length = mdb_get_int32(header, 0);
+	guint32 flags = raw_length & 0xc0000000;
+	size_t length = raw_length & 0x3fffffff;
+	if ((flags != 0 && flags != 0x40000000 && flags != 0x80000000) ||
+			(mdb->f->read_callback && length > mdb->f->file_size)) {
+		error = "Invalid catalog long-value header";
+		goto fail;
+	}
+	result = malloc(length ? length : 1);
+	if (!result) {
+		error = "Cannot allocate the catalog long value";
+		goto fail;
+	}
+	if (flags == 0x80000000) {
+		if (length != col->cur_value_len - MDB_MEMO_OVERHEAD) {
+			error = "Invalid inline catalog long-value length";
+			goto fail;
+		}
+		memcpy(result, header + MDB_MEMO_OVERHEAD, length);
+	} else {
+		guint32 next = mdb_get_int32(header, 4);
+		guint32 anchor = next;
+		uint64_t power = 1, distance = 0;
+		size_t pos = 0;
+		while (next) {
+			if (distance && next == anchor) {
+				error = "Catalog long-value pages form a cycle";
+				goto fail;
+			}
+			if (distance == power) {
+				anchor = next;
+				power *= 2;
+				distance = 0;
+			}
+			void *buffer;
+			int offset;
+			size_t chunk;
+			if (mdb_find_pg_row(mdb, next, &buffer, &offset, &chunk))
+				goto fail;
+			unsigned char *data = (unsigned char *)buffer + offset;
+			if (!flags) {
+				if (chunk < 4) {
+					error = "Catalog long-value block is too short";
+					goto fail;
+				}
+				next = mdb_get_int32(data, 0);
+				data += 4;
+				chunk -= 4;
+			} else {
+				next = 0;
+			}
+			if (!chunk || chunk > length - pos) {
+				error = "Invalid catalog long-value block length";
+				goto fail;
+			}
+			memcpy(result + pos, data, chunk);
+			pos += chunk;
+			++distance;
+		}
+		if (pos != length) {
+			error = "Catalog long value is incomplete";
+			goto fail;
+		}
+	}
+	if (size) *size = length;
 	return result;
+fail:
+	if (error)
+		mdb_set_read_error(mdb, MDB_READ_FORMAT_ERROR, source_page, error);
+	free(result);
+	return NULL;
 }
 
 #ifdef MDB_COPY_OLE
