@@ -406,6 +406,7 @@ typedef struct {
 	unsigned char     is_long_auto;
 	unsigned char     is_uuid_auto;
 	unsigned char     ext_flags;
+	unsigned char     flags;
 	unsigned int      text_code_page;
 	guint32           complex_id;
 	MdbProperties	*props;
