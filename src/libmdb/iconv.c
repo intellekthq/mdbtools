@@ -48,21 +48,36 @@ static size_t decompress_unicode(MdbHandle *mdb, const char *src, size_t slen, c
 }
 
 #ifdef HAVE_ICONV
-static size_t decompressed_to_utf8_with_iconv(MdbHandle *mdb, const char *in_ptr, size_t len_in, char *dest, size_t dlen) {
+size_t mdb_iconv_to_utf8(MdbHandle *mdb, iconv_t converter, unsigned int code_page,
+                       const char *in_ptr, size_t len_in, char *dest, size_t dlen) {
 	char *out_ptr = dest;
-	size_t len_out = dlen - 1;
-
-	iconv(mdb->iconv_in, NULL, NULL, NULL, NULL);
-	if (iconv(mdb->iconv_in, (ICONV_CONST char **)&in_ptr, &len_in,
-	          &out_ptr, &len_out) == (size_t)-1 || len_in) {
-		mdb_set_read_error(mdb, MDB_READ_FORMAT_ERROR, mdb->cur_pg,
-		                  errno == E2BIG ? "Text output buffer is too small" : "Invalid text encoding");
-		dest[0] = '\0';
+	size_t len_out;
+	if (!dlen) {
+		mdb_set_read_error(mdb, MDB_READ_FORMAT_ERROR, mdb->cur_pg, "Text output buffer is too small");
 		return 0;
+	}
+	len_out = dlen - 1;
+
+	iconv(converter, NULL, NULL, NULL, NULL);
+	while (len_in) {
+		/* CP1258 converters can compose adjacent bytes. Preserve each stored code point. */
+		size_t chunk = code_page == 1258 ? 1 : len_in;
+		size_t remaining = chunk;
+		if (iconv(converter, (ICONV_CONST char **)&in_ptr, &remaining,
+		          &out_ptr, &len_out) != 0 || remaining)
+			goto fail;
+		len_in -= chunk;
+		if (iconv(converter, NULL, NULL, &out_ptr, &len_out) != 0)
+			goto fail;
 	}
 	dlen -= len_out + 1;
 	dest[dlen] = '\0';
 	return dlen;
+fail:
+	mdb_set_read_error(mdb, MDB_READ_FORMAT_ERROR, mdb->cur_pg,
+	                  errno == E2BIG ? "Text output buffer is too small" : "Invalid text encoding");
+	dest[0] = '\0';
+	return 0;
 }
 #else
 /* Windows-1252 is Latin-1 but for 0x80 to 0x9F. The five bytes it leaves
@@ -229,7 +244,8 @@ mdb_unicode2ascii(MdbHandle *mdb, const char *src, size_t slen, char *dest, size
 	}
 
 #ifdef HAVE_ICONV
-	dlen = decompressed_to_utf8_with_iconv(mdb, in_ptr, len_in, dest, dlen);
+	dlen = mdb_iconv_to_utf8(mdb, mdb->iconv_in, IS_JET3(mdb) ? mdb->f->code_page : 1200,
+	                         in_ptr, len_in, dest, dlen);
 #else
 	dlen = decompressed_to_utf8_without_iconv(mdb, in_ptr, len_in, dest, dlen);
 #endif
@@ -338,8 +354,7 @@ mdb_target_charset(MdbHandle *mdb)
 }
 
 /* See: https://docs.microsoft.com/en-us/windows/win32/Intl/code-page-identifiers */
-#ifdef HAVE_ICONV
-static const char *mdb_iconv_name_from_code_page(int code_page) {
+const char *mdb_iconv_name_from_code_page(int code_page) {
 	const char *jet3_iconv_code = NULL;
 	switch (code_page) {
 		case 437: jet3_iconv_code="IBM437"; break;
@@ -355,9 +370,10 @@ static const char *mdb_iconv_name_from_code_page(int code_page) {
 		case 866: jet3_iconv_code="IBM866"; break;
 		case 869: jet3_iconv_code="IBM869"; break;
 		case 874: jet3_iconv_code="WINDOWS-874"; break;
-		case 932: jet3_iconv_code="SHIFT-JIS"; break;
+		case 932: jet3_iconv_code="CP932"; break;
 		case 936: jet3_iconv_code="WINDOWS-936"; break;
-		case 950: jet3_iconv_code="BIG-5"; break;
+		case 949: jet3_iconv_code="CP949"; break;
+		case 950: jet3_iconv_code="CP950"; break;
 		case 951: jet3_iconv_code="BIG5-HKSCS"; break;
 		case 1200: jet3_iconv_code="UTF-16LE"; break;
 		case 1201: jet3_iconv_code="UTF-16BE"; break;
@@ -385,8 +401,8 @@ static const char *mdb_iconv_name_from_code_page(int code_page) {
 		case 28597: jet3_iconv_code="ISO-8859-7"; break;
 		case 28598: jet3_iconv_code="ISO-8859-8"; break;
 		case 28599: jet3_iconv_code="ISO-8859-9"; break;
-		case 28503: jet3_iconv_code="ISO-8859-13"; break;
-		case 28505: jet3_iconv_code="ISO-8859-15"; break;
+		case 28603: jet3_iconv_code="ISO-8859-13"; break;
+		case 28605: jet3_iconv_code="ISO-8859-15"; break;
 		case 51932: jet3_iconv_code="EUC-JP"; break;
 		case 51936: jet3_iconv_code="EUC-CN"; break;
 		case 51949: jet3_iconv_code="EUC-KR"; break;
@@ -396,7 +412,6 @@ static const char *mdb_iconv_name_from_code_page(int code_page) {
 	}
 	return jet3_iconv_code;
 }
-#endif
 
 void mdb_iconv_init(MdbHandle *mdb)
 {
