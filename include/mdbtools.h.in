@@ -124,7 +124,9 @@ enum {
 	MDB_MEMO = 0x0c,
 	MDB_REPID = 0x0f,
 	MDB_NUMERIC = 0x10,
-	MDB_COMPLEX = 0x12
+	MDB_COMPLEX = 0x12,
+	MDB_BIGINT = 0x13,
+	MDB_EXTDATETIME = 0x14
 };
 
 /* SARG operators */

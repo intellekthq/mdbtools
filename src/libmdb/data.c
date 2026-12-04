@@ -288,8 +288,10 @@ static int mdb_fixed_value_size(int col_type)
 		case MDB_COMPLEX:
 		case MDB_FLOAT: return 4;
 		case MDB_MONEY:
+		case MDB_BIGINT:
 		case MDB_DOUBLE:
 		case MDB_DATETIME: return 8;
+		case MDB_EXTDATETIME: return 42;
 		case MDB_REPID: return 16;
 		case MDB_NUMERIC: return 17;
 	}
