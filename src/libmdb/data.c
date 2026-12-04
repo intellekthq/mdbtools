@@ -317,7 +317,7 @@ mdb_xfer_bound_data(MdbHandle *mdb, int start, MdbColumn *col, int len)
 {
 int ret;
 	/* a truncated fixed width value would be decoded from past its end */
-	if (len && !mdb_fixed_value_ok(mdb, col->col_type, len)) {
+	if (len && !(col->ext_flags & 0xc0) && !mdb_fixed_value_ok(mdb, col->col_type, len)) {
 		col->cur_value_is_null = 1;
 		len = 0;
 	}
@@ -465,7 +465,8 @@ static int mdb_read_row_at(MdbTableDef *table, int row_start, size_t row_size)
 	/* use num_cols instead of num_fields -- bsb 03/04/02 */
 	for (i = 0; i < table->num_cols; i++) {
 		col = g_ptr_array_index(table->columns,fields[i].colnum);
-		if (!fields[i].is_null && fields[i].siz < mdb_fixed_value_size(col->col_type)) {
+		if (!fields[i].is_null && !(col->ext_flags & 0xc0) &&
+				fields[i].siz < mdb_fixed_value_size(col->col_type)) {
 			mdb_set_read_error(mdb, MDB_READ_FORMAT_ERROR, mdb->cur_pg, "Fixed-width column value is too short");
 			free(fields);
 			return 0;
@@ -484,9 +485,10 @@ static int _mdb_attempt_bind(MdbHandle *mdb,
 	int offset, 
 	int len)
 {
-	/* booleans use the null bit to store their value and are never NULL */
-	col->cur_value_is_null = (col->col_type != MDB_BOOL && isnull);
-	if (col->col_type == MDB_BOOL) {
+	/* Ordinary booleans store their value in the null bitmap. */
+	int bitmap_boolean = col->col_type == MDB_BOOL && !(col->ext_flags & 0xc0);
+	col->cur_value_is_null = (!bitmap_boolean && isnull);
+	if (bitmap_boolean) {
 		mdb_xfer_bound_bool(mdb, col, isnull);
 	} else if (isnull) {
 		mdb_xfer_bound_data(mdb, 0, col, 0);

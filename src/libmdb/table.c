@@ -390,7 +390,7 @@ GPtrArray *mdb_read_columns(MdbTableDef *table)
 		//fprintf(stdout,"fixed column offset %d\n",pcol->fixed_offset);
 		//fprintf(stdout,"col type %s\n",pcol->is_fixed ? "fixed" : "variable");
 
-		if (pcol->col_type != MDB_BOOL) {
+		if (pcol->col_type != MDB_BOOL || (pcol->ext_flags & 0xc0)) {
 			// col_size_offset == 16 or 23
 			pcol->col_size = mdb_get_int16(col, fmt->col_size_offset);
 		} else {
@@ -399,7 +399,7 @@ GPtrArray *mdb_read_columns(MdbTableDef *table)
 		
 		g_ptr_array_add(table->columns, pcol);
 		if ((unsigned int)pcol->col_num >= max_cols ||
-				(!pcol->is_fixed && pcol->col_type != MDB_BOOL &&
+				(!pcol->is_fixed && (pcol->col_type != MDB_BOOL || (pcol->ext_flags & 0xc0)) &&
 				 (unsigned int)pcol->var_col_num >= table->num_var_cols)) {
 			mdb_set_read_error(mdb, MDB_READ_FORMAT_ERROR, mdb->cur_pg,
 			                  "Column number exceeds the table column count");
@@ -408,7 +408,8 @@ GPtrArray *mdb_read_columns(MdbTableDef *table)
 			MdbColumn *previous = g_ptr_array_index(table->columns, j);
 			if (previous->col_num == pcol->col_num ||
 					(!previous->is_fixed && !pcol->is_fixed &&
-					 previous->col_type != MDB_BOOL && pcol->col_type != MDB_BOOL &&
+					 (previous->col_type != MDB_BOOL || (previous->ext_flags & 0xc0)) &&
+					 (pcol->col_type != MDB_BOOL || (pcol->ext_flags & 0xc0)) &&
 					 previous->var_col_num == pcol->var_col_num)) {
 				mdb_set_read_error(mdb, MDB_READ_FORMAT_ERROR, mdb->cur_pg,
 				                  "Duplicate column number in table definition");
