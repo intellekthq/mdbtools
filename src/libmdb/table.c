@@ -382,6 +382,8 @@ GPtrArray *mdb_read_columns(MdbTableDef *table)
 		pcol->is_long_auto = col[fmt->col_flags_offset] & 0x04 ? 1 : 0;
 		pcol->is_uuid_auto = col[fmt->col_flags_offset] & 0x40 ? 1 : 0;
 		pcol->ext_flags = IS_JET3(mdb) ? 0 : col[16];
+		if (!IS_JET3(mdb) && pcol->col_type == MDB_COMPLEX)
+			pcol->complex_id = mdb_get_int32(col, 11);
 		if (IS_JET3(mdb) && (pcol->col_type == MDB_TEXT || pcol->col_type == MDB_MEMO))
 			pcol->text_code_page = mdb_get_int16(col, 11);
 
