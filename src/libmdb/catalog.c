@@ -18,6 +18,26 @@
 
 #include "mdbtools.h"
 
+static int mdb_catalog_bind(MdbTableDef *table, const char *name, int type,
+                            int width, void *buffer, int *length)
+{
+	MdbHandle *mdb = table->entry->mdb;
+	int index = mdb_bind_column_by_name(table, (char *)name, buffer, length);
+	if (index < 1) {
+		mdb_set_read_error(mdb, MDB_READ_FORMAT_ERROR, mdb->cur_pg,
+		                  "A required catalog column is missing");
+		return -1;
+	}
+	MdbColumn *column = g_ptr_array_index(table->columns, index - 1);
+	if (column->col_type != type || (width &&
+			(!column->is_fixed || column->col_size != width))) {
+		mdb_set_read_error(mdb, MDB_READ_FORMAT_ERROR, mdb->cur_pg,
+		                  "Invalid catalog column type or width");
+		return -1;
+	}
+	return index;
+}
+
 const char *
 mdb_get_objtype_string(int obj_type)
 {
@@ -77,6 +97,7 @@ GPtrArray *mdb_read_catalog (MdbHandle *mdb, int objtype)
 	int i;
 	MdbColumn *col_props;
 	int kkd_size_ole;
+	int required[4];
 
 	if (!mdb) return NULL;
 	if (mdb->catalog) mdb_free_catalog(mdb);
@@ -111,16 +132,17 @@ GPtrArray *mdb_read_catalog (MdbHandle *mdb, int objtype)
 		goto cleanup;
 	}
 
-    if (mdb_bind_column_by_name(table, "Id", obj_id, NULL) == -1 ||
-        mdb_bind_column_by_name(table, "Name", obj_name, NULL) == -1 ||
-        mdb_bind_column_by_name(table, "Type", obj_type, NULL) == -1 ||
-        mdb_bind_column_by_name(table, "Flags", obj_flags, NULL) == -1) {
+    required[0] = mdb_catalog_bind(table, "Id", MDB_LONGINT, 4, obj_id, NULL);
+    required[1] = mdb_catalog_bind(table, "Name", MDB_TEXT, 0, obj_name, NULL);
+    required[2] = mdb_catalog_bind(table, "Type", MDB_INT, 2, obj_type, NULL);
+    required[3] = mdb_catalog_bind(table, "Flags", MDB_LONGINT, 4, obj_flags, NULL);
+    if (required[0] < 1 || required[1] < 1 || required[2] < 1 || required[3] < 1) {
         fprintf(stderr, "Unable to bind columns from table %s (%d columns found)\n",
                 msysobj.object_name, table->num_cols);
         mdb_free_catalog(mdb);
         goto cleanup;
     }
-    if ((i = mdb_bind_column_by_name(table, "LvProp", obj_props, &kkd_size_ole)) == -1) {
+    if ((i = mdb_catalog_bind(table, "LvProp", MDB_OLE, 0, obj_props, &kkd_size_ole)) == -1) {
         fprintf(stderr, "Unable to bind column %s from table %s\n", "LvProp", msysobj.object_name);
         mdb_free_catalog(mdb);
         goto cleanup;
@@ -130,6 +152,24 @@ GPtrArray *mdb_read_catalog (MdbHandle *mdb, int objtype)
 	mdb_rewind_table(table);
 
 	while (mdb_fetch_row(table)) {
+		for (i = 0; i < 4; ++i) {
+			MdbColumn *column = g_ptr_array_index(table->columns, required[i] - 1);
+			if (column->cur_value_is_null)
+				mdb_set_read_error(mdb, MDB_READ_FORMAT_ERROR, mdb->cur_pg,
+				                  "A required catalog value is NULL");
+		}
+		if (mdb->read_error != MDB_READ_OK)
+			break;
+		MdbColumn *name_column = g_ptr_array_index(table->columns, required[1] - 1);
+		int name_length = mdb_unicode2ascii(mdb,
+		    (char *)mdb->pg_buf + name_column->cur_value_start, name_column->cur_value_len,
+		    obj_name, mdb->bind_size);
+		if (!name_length || name_length >= sizeof(msysobj.object_name) ||
+				strlen(obj_name) != (size_t)name_length)
+			mdb_set_read_error(mdb, MDB_READ_FORMAT_ERROR, mdb->cur_pg,
+			                  "Invalid catalog object name");
+		if (mdb->read_error != MDB_READ_OK)
+			break;
 		type = atoi(obj_type);
 		if (objtype==MDB_ANY || type == objtype) {
 			//fprintf(stderr, "obj_id: %10ld objtype: %-3d (0x%04x) obj_name: %s\n",
