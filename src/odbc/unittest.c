@@ -20,9 +20,10 @@
 #include <string.h>
 #include <sql.h>
 #include <sqlext.h>
+#include "mdbtools.h"
 
-// This test requires the presence of nwind.mdb in the MDBPATH.
-// It is stored in a separate repository: https://github.com/mdbtools/mdbtestdata
+// MDBPATH must contain nwind.mdb, decimal.mdb, and decimal.accdb.
+// Extract the archive at TEST_DATA_URL in .github/workflows/build.yml into test/.
 
 #define SALES_PERSON_LEN 2
 #define STATUS_LEN 6
@@ -387,6 +388,191 @@ static int test_precision_scale(HSTMT hstmt)
 	return 0;
 }
 
+static int test_unavailable_decimal_metadata(void)
+{
+	MdbColumn col = { 0 };
+	MdbTableDef table = { 0 };
+	MdbCatalogEntry entry = { 0 };
+	MdbHandle mdb = { 0 };
+	MdbFile file = { 0 };
+
+	col.col_type = MDB_NUMERIC;
+	col.col_scale = 4;
+	col.col_prec = 2;
+	if (mdb_col_get_decimal_precision(NULL) != -1 || mdb_col_get_decimal_scale(NULL) != -1 ||
+			mdb_col_get_decimal_precision(&col) != -1 || mdb_col_get_decimal_scale(&col) != -1)
+		return 1;
+	col.table = &table;
+	table.entry = &entry;
+	entry.mdb = &mdb;
+	if (mdb_col_get_decimal_precision(&col) != -1 || mdb_col_get_decimal_scale(&col) != -1)
+		return 1;
+	mdb.f = &file;
+	file.jet_version = MDB_VER_JET3;
+	if (mdb_col_get_decimal_precision(&col) != -1 || mdb_col_get_decimal_scale(&col) != -1)
+		return 1;
+	file.jet_version = MDB_VER_JET4;
+	col.col_type = MDB_MONEY;
+	if (mdb_col_get_decimal_precision(&col) != -1 || mdb_col_get_decimal_scale(&col) != -1)
+		return 1;
+	col.col_type = MDB_NUMERIC;
+	col.col_scale = 0;
+	col.col_prec = 0;
+	if (mdb_col_get_decimal_precision(&col) != -1 || mdb_col_get_decimal_scale(&col) != -1)
+		return 1;
+	printf("Unavailable Decimal metadata checks passed.\n");
+	return 0;
+}
+
+static int test_decimals(HENV environment, const char *filename)
+{
+	static const char *columns[] = { "Small", "Whole", "Fraction", "Wide" };
+	static const int precision[] = { 4, 28, 28, 28 }, scale[] = { 2, 0, 28, 6 };
+	/* Unsigned little-endian coefficients for Wide (scale 6).
+	 * The sign is checked separately. */
+	static const unsigned char magnitudes[][SQL_MAX_NUMERIC_LEN] = {
+		/* 1234567890123456789012.345678 */
+		{ 0x4e, 0xf3, 0x38, 0xbe, 0x91, 0x7a, 0x79, 0x6d, 0xeb, 0x35, 0xfd, 0x03 },
+		/* -9999999999999999999999.999999 */
+		{ 0xff, 0xff, 0xff, 0x0f, 0x61, 0x02, 0x25, 0x3e, 0x5e, 0xce, 0x4f, 0x20 },
+		/* 0.000000 */
+		{ 0 },
+		/* 12.340000 */
+		{ 0x20, 0x4b, 0xbc }
+	};
+	static const struct { const char *text; int magnitude; } rows[] = {
+		{ "1234567890123456789012.345678", 0 },
+		{ "-9999999999999999999999.999999", 1 },
+		{ "0.000000", 2 }, { NULL, 2 },
+		{ "1234567890123456789012.345678", 0 }, { "12.340000", 3 }
+	};
+	MdbHandle *mdb = mdb_open(filename, MDB_NOFLAGS);
+	MdbTableDef *table = NULL;
+	HDBC connection = SQL_NULL_HDBC;
+	HSTMT statement = SQL_NULL_HSTMT;
+	char connect_string[128], *formatted;
+	SQLCHAR text[128];
+	SQL_NUMERIC_STRUCT numeric;
+	SQLINTEGER id;
+	SQLLEN indicator;
+	SQLCHAR name[128];
+	SQLSMALLINT type, actual_scale, nullable, decimal_digits;
+	SQLULEN actual_precision;
+	SQLLEN precision_attr, scale_attr;
+	SQLINTEGER column_size;
+	unsigned int column, row;
+	int failed = 1;
+
+	if (!mdb || !(table = mdb_read_table_by_name(mdb, "Decimals", MDB_TABLE)) ||
+			!mdb_read_columns(table) || table->num_cols != 5)
+		goto cleanup;
+	for (column = 0; column < 4; column++) {
+		MdbColumn *col = g_ptr_array_index(table->columns, column + 1);
+		if (strcmp(col->name, columns[column]) || col->col_prec != scale[column] ||
+				col->col_scale != precision[column] ||
+				mdb_col_get_decimal_precision(col) != precision[column] ||
+				mdb_col_get_decimal_scale(col) != scale[column] ||
+				mdb_col_disp_size(col) != precision[column] + 2) {
+			fprintf(stderr, "%s/%s: precision=%d scale=%d col_prec=%d col_scale=%d display=%d; "
+				"expected precision=%d scale=%d col_prec=%d col_scale=%d display=%d\n",
+				filename, col->name, mdb_col_get_decimal_precision(col), mdb_col_get_decimal_scale(col),
+				col->col_prec, col->col_scale, mdb_col_disp_size(col), precision[column], scale[column],
+				scale[column], precision[column], precision[column] + 2);
+			goto cleanup;
+		}
+	}
+	if (!mdb_fetch_row(table))
+		goto cleanup;
+	formatted = mdb_numeric_to_string(mdb,
+		((MdbColumn *)g_ptr_array_index(table->columns, 1))->cur_value_start, 4, 2);
+	failed = strcmp(formatted, "12.34") != 0;
+	if (failed)
+		fprintf(stderr, "Legacy formatter returned '%s', expected '12.34'\n", formatted);
+	g_free(formatted);
+	if (failed)
+		goto cleanup;
+	failed = 1;
+	if (SQLAllocConnect(environment, &connection) != SQL_SUCCESS)
+		goto cleanup;
+	snprintf(connect_string, sizeof(connect_string), "DBQ=%s", filename);
+	if (!SQL_SUCCEEDED(SQLDriverConnect(connection, NULL, (SQLCHAR *)connect_string,
+			SQL_NTS, NULL, 0, NULL, SQL_DRIVER_NOPROMPT)) ||
+			SQLAllocStmt(connection, &statement) != SQL_SUCCESS)
+		goto cleanup;
+	if (SQLExecDirect(statement, (SQLCHAR *)"SELECT Small, Whole, Fraction, Wide FROM Decimals",
+			SQL_NTS) != SQL_SUCCESS)
+		goto cleanup;
+	for (column = 0; column < 4; column++) {
+		if (SQLDescribeCol(statement, column + 1, name, sizeof(name), NULL, &type,
+				&actual_precision, &actual_scale, &nullable) != SQL_SUCCESS ||
+				strcmp((char *)name, columns[column]) || type != SQL_NUMERIC ||
+				actual_precision != (SQLULEN)precision[column] || actual_scale != scale[column] ||
+				SQLColAttributes(statement, column + 1, SQL_DESC_PRECISION, NULL, 0, NULL,
+					&precision_attr) != SQL_SUCCESS ||
+				SQLColAttributes(statement, column + 1, SQL_DESC_SCALE, NULL, 0, NULL,
+					&scale_attr) != SQL_SUCCESS ||
+				precision_attr != precision[column] || scale_attr != scale[column])
+			goto cleanup;
+	}
+	SQLFreeStmt(statement, SQL_CLOSE);
+	if (SQLColumns(statement, NULL, 0, NULL, 0, (SQLCHAR *)"Decimals", SQL_NTS, NULL, 0) != SQL_SUCCESS ||
+			SQLFetch(statement) != SQL_SUCCESS ||
+			SQLGetData(statement, 4, SQL_C_CHAR, name, sizeof(name), &indicator) != SQL_SUCCESS ||
+			indicator == SQL_NULL_DATA || strcmp((char *)name, "Id"))
+		goto cleanup;
+	for (column = 0; column < 4; column++) {
+		if (SQLFetch(statement) != SQL_SUCCESS ||
+				SQLGetData(statement, 4, SQL_C_CHAR, name, sizeof(name), &indicator) != SQL_SUCCESS ||
+				indicator == SQL_NULL_DATA || strcmp((char *)name, columns[column]) ||
+				SQLGetData(statement, 7, SQL_C_SLONG, &column_size, sizeof(column_size), &indicator) != SQL_SUCCESS ||
+				indicator == SQL_NULL_DATA || column_size != precision[column] ||
+				SQLGetData(statement, 9, SQL_C_SSHORT, &decimal_digits, sizeof(decimal_digits), &indicator) != SQL_SUCCESS ||
+				indicator == SQL_NULL_DATA || decimal_digits != scale[column])
+			goto cleanup;
+	}
+	if (SQLFetch(statement) != SQL_NO_DATA_FOUND)
+		goto cleanup;
+	SQLFreeStmt(statement, SQL_CLOSE);
+	if (SQLExecDirect(statement, (SQLCHAR *)"SELECT Id, Wide, Wide FROM Decimals ORDER BY Id",
+			SQL_NTS) != SQL_SUCCESS)
+		goto cleanup;
+	for (row = 0; row < sizeof(rows) / sizeof(rows[0]); row++) {
+		if (SQLFetch(statement) != SQL_SUCCESS ||
+				SQLGetData(statement, 1, SQL_C_SLONG, &id, sizeof(id), &indicator) != SQL_SUCCESS ||
+				id != (SQLINTEGER)(row + 1) ||
+				SQLGetData(statement, 2, SQL_C_CHAR, text, sizeof(text), &indicator) != SQL_SUCCESS)
+			goto cleanup;
+		if (rows[row].text ? indicator != (SQLLEN)strlen(rows[row].text) ||
+				strcmp((char *)text, rows[row].text) : indicator != SQL_NULL_DATA)
+			goto cleanup;
+		memset(&numeric, 0, sizeof(numeric));
+		if (SQLGetData(statement, 3, SQL_C_NUMERIC, &numeric, sizeof(numeric), &indicator) != SQL_SUCCESS)
+			goto cleanup;
+		if (rows[row].text ? indicator != (SQLLEN)sizeof(numeric) || numeric.precision != 28 ||
+				numeric.scale != 6 || numeric.sign != (rows[row].text[0] != '-') ||
+				memcmp(numeric.val, magnitudes[rows[row].magnitude], sizeof(numeric.val)) :
+				indicator != SQL_NULL_DATA)
+			goto cleanup;
+	}
+	failed = SQLFetch(statement) != SQL_NO_DATA_FOUND;
+cleanup:
+	if (statement != SQL_NULL_HSTMT)
+		SQLFreeStmt(statement, SQL_DROP);
+	if (connection != SQL_NULL_HDBC) {
+		SQLDisconnect(connection);
+		SQLFreeConnect(connection);
+	}
+	if (table)
+		mdb_free_tabledef(table);
+	if (mdb)
+		mdb_close(mdb);
+	if (failed)
+		fprintf(stderr, "Decimal checks failed: %s\n", filename);
+	else
+		printf("Decimal metadata, text, exact values, and NULL checks passed: %s\n", filename);
+	return failed;
+}
+
 /* Fetch Products.UnitPrice (21.35) of product 5 */
 static int fetch_price(HSTMT hstmt)
 {
@@ -417,7 +603,7 @@ static int check_sqlstate(HSTMT hstmt, const char *what, const char *expected)
 /* Converting currency values to numeric C types */
 static int test_exact_numeric_conversions(HSTMT hstmt)
 {
-	SQLCHAR buf[4];
+	SQLCHAR buf[4], state[6];
 	SQL_NUMERIC_STRUCT ns;
 	SQLLEN ind, disp = 0;
 	double d = 0;
@@ -455,7 +641,7 @@ static int test_exact_numeric_conversions(HSTMT hstmt)
 		fprintf(stderr, "SQL_C_SBIGINT: %d, expected 21\n", (int)big);
 		return 1;
 	}
-	SQLError(SQL_NULL_HENV, SQL_NULL_HDBC, hstmt, buf, NULL, NULL, 0, NULL);
+	SQLError(SQL_NULL_HENV, SQL_NULL_HDBC, hstmt, state, NULL, NULL, 0, NULL);
 
 	if (fetch_price(hstmt))
 		return 1;
@@ -489,7 +675,7 @@ static int test_exact_numeric_conversions(HSTMT hstmt)
 	}
 	if (check_sqlstate(hstmt, "SQL_C_CHAR into 4 bytes", "01004"))
 		return 1;
-	if (SQLError(SQL_NULL_HENV, SQL_NULL_HDBC, hstmt, buf, NULL, NULL, 0, NULL) != SQL_NO_DATA_FOUND) {
+	if (SQLError(SQL_NULL_HENV, SQL_NULL_HDBC, hstmt, state, NULL, NULL, 0, NULL) != SQL_NO_DATA_FOUND) {
 		fprintf(stderr, "SQLError reported the same diagnostic twice\n");
 		return 1;
 	}
@@ -953,5 +1139,13 @@ int i;
 	if (test_params(hdbc, hstmt))
 		return 1;
 
+	if (test_unavailable_decimal_metadata() || test_decimals(henv, "decimal.mdb") ||
+			test_decimals(henv, "decimal.accdb"))
+		return 1;
+
+	SQLFreeStmt(hstmt, SQL_DROP);
+	SQLDisconnect(hdbc);
+	SQLFreeConnect(hdbc);
+	SQLFreeEnv(henv);
 	return 0;
 }

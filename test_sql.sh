@@ -1,7 +1,6 @@
 #!/bin/bash
 
-# Simple test script; run after performing
-# git clone https://github.com/mdbtools/mdbtestdata.git test
+# Extract the archive at TEST_DATA_URL in .github/workflows/build.yml into test/.
 ./src/util/mdb-sql -i test/sql/nwind.sql test/data/nwind.mdb
 
 # Regression tests: run each tests/sql/*.sql against nwind.mdb and compare
@@ -16,6 +15,13 @@ for sql in tests/sql/*.sql; do
 		printf '%s\n' "$actual" > "$expected"
 	elif ! printf '%s\n' "$actual" | diff -u "$expected" -; then
 		printf 'FAILED: %s\n' "$sql"
+		rc=1
+	fi
+done
+for fixture in test/data/decimal.mdb test/data/decimal.accdb; do
+	actual="$(./src/util/mdb-sql -P -i test/sql/decimal.sql "$fixture" 2>&1)"
+	if ! printf '%s\n' "$actual" | diff -u tests/sql/decimal.expected -; then
+		printf 'FAILED: Decimal queries in %s\n' "$fixture"
 		rc=1
 	fi
 done

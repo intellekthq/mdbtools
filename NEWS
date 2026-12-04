@@ -1,3 +1,14 @@
+Unreleased
+==========
+
+libmdb:
+* Add Decimal precision and scale accessors for Jet4 and ACE files (#311).
+  mdb_col_get_decimal_precision returns declared total digits.
+  mdb_col_get_decimal_scale returns declared fractional digits.
+  Other column types, Jet3 files, and columns without a file return -1.
+  Columns without declared precision also return -1.
+  Existing MdbColumn fields and mdb_numeric_to_string retain their behavior.
+
 Version 1.0.0
 =============
 

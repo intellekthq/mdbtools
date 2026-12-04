@@ -1,0 +1,10 @@
+CREATE TABLE IF NOT EXISTS "decimals"
+ (
+	"id"			INTEGER, 
+	"small"			NUMERIC (4, 2), 
+	"whole"			NUMERIC (28, 0), 
+	"fraction"			NUMERIC (28, 28), 
+	"wide"			NUMERIC (28, 6)
+);
+
+

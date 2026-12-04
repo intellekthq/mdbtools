@@ -474,3 +474,21 @@ int mdb_col_is_shortdate(const MdbColumn *col) {
     const char *format = mdb_col_get_prop(col, "Format");
     return format && !strcmp(format, "Short Date");
 }
+
+static int mdb_col_has_decimal_metadata(const MdbColumn *col)
+{
+	return col && col->col_type == MDB_NUMERIC && col->col_scale > 0 && col->table &&
+		col->table->entry && col->table->entry->mdb &&
+		col->table->entry->mdb->f &&
+		!IS_JET3(col->table->entry->mdb);
+}
+
+int mdb_col_get_decimal_precision(const MdbColumn *col)
+{
+	return mdb_col_has_decimal_metadata(col) ? col->col_scale : -1;
+}
+
+int mdb_col_get_decimal_scale(const MdbColumn *col)
+{
+	return mdb_col_has_decimal_metadata(col) ? col->col_prec : -1;
+}

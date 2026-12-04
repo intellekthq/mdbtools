@@ -1,7 +1,7 @@
 name: build
 on: [ push, pull_request ]
 env:
-  TEST_DATA_URL: https://github.com/mdbtools/mdbtestdata/archive/refs/heads/master.tar.gz
+  TEST_DATA_URL: https://github.com/intellekthq/mdbtestdata/archive/072950db48555c794f1dafce150bfd28372bbb54.tar.gz
 jobs:
   linux:
     runs-on: ubuntu-latest
@@ -141,6 +141,8 @@ jobs:
           install: >-
             autotools
             base-devel
+            bison
+            flex
             gcc
             git
             glib2-devel
