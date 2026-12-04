@@ -18,6 +18,50 @@
 
 #include "mdbtools.h"
 #include "mdbprivate.h"
+#include <limits.h>
+
+static int mdb_table_next_page(MdbHandle *mdb)
+{
+	guint32 next = mdb_get_int32(mdb->pg_buf, 4);
+	if (!next) {
+		mdb_set_read_error(mdb, MDB_READ_FORMAT_ERROR, mdb->cur_pg,
+		                  "Table definition is incomplete");
+		return 0;
+	}
+	if (!mdb_read_pg(mdb, next))
+		return 0;
+	if (mdb->pg_buf[0] != 2) {
+		mdb_set_read_error(mdb, MDB_READ_FORMAT_ERROR, next,
+		                  "Invalid table definition page type");
+		return 0;
+	}
+	return 1;
+}
+
+static int mdb_check_table_pages(MdbHandle *mdb, unsigned long first)
+{
+	uint64_t power = 1, distance = 1;
+	unsigned long anchor = first;
+	guint32 next = mdb_get_int32(mdb->pg_buf, 4);
+	/* Brent's cycle check uses constant memory for the page chain. */
+	while (next) {
+		if (next == anchor) {
+			mdb_set_read_error(mdb, MDB_READ_FORMAT_ERROR, next,
+			                  "Table definition pages form a cycle");
+			return 0;
+		}
+		if (distance == power) {
+			anchor = next;
+			power *= 2;
+			distance = 0;
+		}
+		if (!mdb_table_next_page(mdb))
+			return 0;
+		next = mdb_get_int32(mdb->pg_buf, 4);
+		++distance;
+	}
+	return mdb_read_pg(mdb, first) != 0;
+}
 
 static gint mdb_col_comparer(MdbColumn **a, MdbColumn **b)
 {
@@ -70,8 +114,8 @@ MdbTableDef *mdb_read_table(MdbCatalogEntry *entry)
         return NULL;
     }
 	if (mdb_get_byte(pg_buf, 0) != 0x02) {
-        fprintf(stderr, "mdb_read_table: Page %lu [size=%d] is not a valid table definition page (First byte = 0x%02X, expected 0x02)\n",
-                entry->table_pg, (int)fmt->pg_size, mdb_get_byte(pg_buf, 0));
+		mdb_set_read_error(mdb, MDB_READ_FORMAT_ERROR, entry->table_pg,
+		                  "Invalid table definition page type");
 		return NULL;
     }
 	table = mdb_alloc_tabledef(entry);
@@ -85,6 +129,14 @@ MdbTableDef *mdb_read_table(MdbCatalogEntry *entry)
 	table->num_cols = mdb_get_int16(pg_buf, fmt->tab_num_cols_offset);
 	table->num_idxs = mdb_get_int32(pg_buf, fmt->tab_num_idxs_offset);
 	table->num_real_idxs = mdb_get_int32(pg_buf, fmt->tab_num_ridxs_offset);
+	if (!table->num_cols || table->num_cols >= MDB_MAX_COLS ||
+			table->num_real_idxs > table->num_idxs ||
+			table->num_real_idxs > (INT_MAX - fmt->tab_cols_start_offset) / fmt->tab_ridx_entry_size) {
+		mdb_set_read_error(mdb, MDB_READ_FORMAT_ERROR, entry->table_pg,
+		                  "Invalid table column or index count");
+		mdb_free_tabledef(table);
+		return NULL;
+	}
 
 	/* grab a copy of the usage map */
 	pg_row = mdb_get_int32(pg_buf, fmt->tab_usage_map_offset);
@@ -147,7 +199,7 @@ MdbTableDef *mdb_read_table_by_name(MdbHandle *mdb, gchar *table_name, int obj_t
 guint32 
 read_pg_if_32(MdbHandle *mdb, int *cur_pos)
 {
-	char c[4];
+	char c[4] = {0};
 
 	read_pg_if_n(mdb, c, cur_pos, 4);
 	return mdb_get_int32(c, 0);
@@ -155,7 +207,7 @@ read_pg_if_32(MdbHandle *mdb, int *cur_pos)
 guint16 
 read_pg_if_16(MdbHandle *mdb, int *cur_pos)
 {
-	char c[2];
+	char c[2] = {0};
 
 	read_pg_if_n(mdb, c, cur_pos, 2);
 	return mdb_get_int16(c, 0);
@@ -163,7 +215,7 @@ read_pg_if_16(MdbHandle *mdb, int *cur_pos)
 guint8
 read_pg_if_8(MdbHandle *mdb, int *cur_pos)
 {
-	guint8 c;
+	guint8 c = 0;
 
 	read_pg_if_n(mdb, &c, cur_pos, 1);
 	return c;
@@ -179,17 +231,22 @@ read_pg_if_n(MdbHandle *mdb, void *buf, int *cur_pos, size_t len)
 	char* _buf = buf;
 	char* _end = buf ? buf + len : NULL;
 
-	if (*cur_pos < 0)
+	if (mdb->read_error != MDB_READ_OK)
 		return NULL;
+	if (*cur_pos < 0) {
+		mdb_set_read_error(mdb, MDB_READ_FORMAT_ERROR, mdb->cur_pg,
+		                  "Invalid table definition offset");
+		return NULL;
+	}
 
 	/* Advance to page which contains the first byte */
 	while (*cur_pos >= mdb->fmt->pg_size) {
-		if (!mdb_read_pg(mdb, mdb_get_int32(mdb->pg_buf,4)))
+		if (!mdb_table_next_page(mdb))
 			return NULL;
 		*cur_pos -= (mdb->fmt->pg_size - 8);
 	}
 	/* Copy pages into buffer */
-	while (*cur_pos + len >= (size_t)mdb->fmt->pg_size) {
+	while (len > (size_t)(mdb->fmt->pg_size - *cur_pos)) {
 		size_t piece_len = mdb->fmt->pg_size - *cur_pos;
 		if (_buf) {
 			if (_buf + piece_len > _end)
@@ -198,7 +255,7 @@ read_pg_if_n(MdbHandle *mdb, void *buf, int *cur_pos, size_t len)
 			_buf += piece_len;
 		}
 		len -= piece_len;
-		if (!mdb_read_pg(mdb, mdb_get_int32(mdb->pg_buf,4)))
+		if (!mdb_table_next_page(mdb))
 			return NULL;
 		*cur_pos = 8;
 	}
@@ -244,6 +301,7 @@ GPtrArray *mdb_read_columns(MdbTableDef *table)
 	unsigned int i;
 	guint j;
 	int cur_pos;
+	unsigned int max_cols;
 	size_t name_sz;
 	GPtrArray *allprops;
 
@@ -259,6 +317,9 @@ GPtrArray *mdb_read_columns(MdbTableDef *table)
 		fprintf(stderr, "mdb_read_columns: Unable to read page %lu\n", table->entry->table_pg);
 		return NULL;
 	}
+	if (!mdb_check_table_pages(mdb, table->entry->table_pg))
+		return NULL;
+	max_cols = mdb_get_int16(mdb->pg_buf, fmt->tab_num_cols_offset - 4);
 
 	table->columns = g_ptr_array_new();
 
@@ -286,8 +347,8 @@ GPtrArray *mdb_read_columns(MdbTableDef *table)
 		 * and 0x0E are not column types (see HACKING.md). Anything else
 		 * means the table definition is corrupt. */
 		if (col[0] == 0 || col[0] == 0x0d || col[0] == 0x0e || col[0] > 0x14) {
-			fprintf(stderr, "mdb_read_columns: column %u of table %s has unknown type 0x%02x; "
-					"the table definition may be corrupt\n", i, table->name, col[0]);
+			mdb_set_read_error(mdb, MDB_READ_FORMAT_ERROR, mdb->cur_pg,
+			                  "Invalid column type in table definition");
 			g_free(col);
 			mdb_free_columns(table->columns);
 			return table->columns = NULL;
@@ -299,7 +360,7 @@ GPtrArray *mdb_read_columns(MdbTableDef *table)
 		pcol->col_type = col[0];
 
 		// col_num_offset == 1 or 5
-		pcol->col_num = col[fmt->col_num_offset];
+		pcol->col_num = mdb_get_int16(col, fmt->col_num_offset);
 
 		//fprintf(stdout,"----- column %d -----\n",pcol->col_num);
 		// col_var == 3 or 7
@@ -337,6 +398,26 @@ GPtrArray *mdb_read_columns(MdbTableDef *table)
 		}
 		
 		g_ptr_array_add(table->columns, pcol);
+		if ((unsigned int)pcol->col_num >= max_cols ||
+				(!pcol->is_fixed && pcol->col_type != MDB_BOOL &&
+				 (unsigned int)pcol->var_col_num >= table->num_var_cols)) {
+			mdb_set_read_error(mdb, MDB_READ_FORMAT_ERROR, mdb->cur_pg,
+			                  "Column number exceeds the table column count");
+		}
+		for (j = 0; j < i; ++j) {
+			MdbColumn *previous = g_ptr_array_index(table->columns, j);
+			if (previous->col_num == pcol->col_num ||
+					(!previous->is_fixed && !pcol->is_fixed &&
+					 previous->col_type != MDB_BOOL && pcol->col_type != MDB_BOOL &&
+					 previous->var_col_num == pcol->var_col_num)) {
+				mdb_set_read_error(mdb, MDB_READ_FORMAT_ERROR, mdb->cur_pg,
+				                  "Duplicate column number in table definition");
+			}
+		}
+		if (mdb->read_error != MDB_READ_OK) {
+			g_free(col);
+			goto fail;
+		}
 	}
 
 	g_free (col);
@@ -352,10 +433,31 @@ GPtrArray *mdb_read_columns(MdbTableDef *table)
 			name_sz = read_pg_if_8(mdb, &cur_pos);
 		else
 			name_sz = read_pg_if_16(mdb, &cur_pos);
+		if (mdb->read_error != MDB_READ_OK)
+			goto fail;
+		if (!name_sz || name_sz > 128 || (!IS_JET3(mdb) && name_sz % 2)) {
+			mdb_set_read_error(mdb, MDB_READ_FORMAT_ERROR, mdb->cur_pg,
+			                  "Invalid column name length");
+			goto fail;
+		}
 		tmp_buf = g_malloc(name_sz);
-		if (read_pg_if_n(mdb, tmp_buf, &cur_pos, name_sz))
-			mdb_unicode2ascii(mdb, tmp_buf, name_sz, pcol->name, sizeof(pcol->name));
+		if (read_pg_if_n(mdb, tmp_buf, &cur_pos, name_sz)) {
+			int length = mdb_unicode2ascii(mdb, tmp_buf, name_sz, pcol->name, sizeof(pcol->name));
+			if (!length || strlen(pcol->name) != (size_t)length)
+				mdb_set_read_error(mdb, MDB_READ_FORMAT_ERROR, mdb->cur_pg,
+				                  "Invalid column name");
+		}
 		g_free(tmp_buf);
+		if (mdb->read_error != MDB_READ_OK)
+			goto fail;
+		for (j = 0; j < i; ++j) {
+			MdbColumn *previous = g_ptr_array_index(table->columns, j);
+			if (!g_ascii_strcasecmp(previous->name, pcol->name)) {
+				mdb_set_read_error(mdb, MDB_READ_FORMAT_ERROR, mdb->cur_pg,
+				                  "Duplicate column name in table definition");
+				goto fail;
+			}
+		}
 	}
 
 	/* Sort the columns by col_num */
@@ -377,6 +479,9 @@ GPtrArray *mdb_read_columns(MdbTableDef *table)
 	table->index_start = cur_pos;
 	table->index_start_pg = mdb->cur_pg;
 	return table->columns;
+fail:
+	mdb_free_columns(table->columns);
+	return table->columns = NULL;
 }
 
 void mdb_table_dump(MdbCatalogEntry *entry)
