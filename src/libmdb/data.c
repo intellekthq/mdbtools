@@ -411,6 +411,12 @@ int mdb_read_row(MdbTableDef *table, unsigned int row)
 		pg_row = mdb_get_int32(mdb->pg_buf, row_start);
 		if (mdb_find_pg_row(mdb, pg_row, &buf, &off, &len) == -1)
 			return 0;
+		if (((unsigned char *)buf)[0] != MDB_PAGE_DATA ||
+				mdb_get_int32(buf, 4) != (long)table->entry->table_pg) {
+			mdb_set_read_error(mdb, MDB_READ_FORMAT_ERROR, pg_row >> 8,
+				"Overflow row points to a page owned by another table");
+			return 0;
+		}
 		/* Make the overflow page the current page: bound values refer
 		 * to offsets within it, and memo/OLE data is read from it after
 		 * this call returns. The table's own data page is read again
