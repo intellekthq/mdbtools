@@ -417,7 +417,7 @@ static int check_sqlstate(HSTMT hstmt, const char *what, const char *expected)
 /* Converting currency values to numeric C types */
 static int test_exact_numeric_conversions(HSTMT hstmt)
 {
-	SQLCHAR buf[4];
+	SQLCHAR buf[4], state[6];
 	SQL_NUMERIC_STRUCT ns;
 	SQLLEN ind, disp = 0;
 	double d = 0;
@@ -455,7 +455,7 @@ static int test_exact_numeric_conversions(HSTMT hstmt)
 		fprintf(stderr, "SQL_C_SBIGINT: %d, expected 21\n", (int)big);
 		return 1;
 	}
-	SQLError(SQL_NULL_HENV, SQL_NULL_HDBC, hstmt, buf, NULL, NULL, 0, NULL);
+	SQLError(SQL_NULL_HENV, SQL_NULL_HDBC, hstmt, state, NULL, NULL, 0, NULL);
 
 	if (fetch_price(hstmt))
 		return 1;
@@ -489,7 +489,7 @@ static int test_exact_numeric_conversions(HSTMT hstmt)
 	}
 	if (check_sqlstate(hstmt, "SQL_C_CHAR into 4 bytes", "01004"))
 		return 1;
-	if (SQLError(SQL_NULL_HENV, SQL_NULL_HDBC, hstmt, buf, NULL, NULL, 0, NULL) != SQL_NO_DATA_FOUND) {
+	if (SQLError(SQL_NULL_HENV, SQL_NULL_HDBC, hstmt, state, NULL, NULL, 0, NULL) != SQL_NO_DATA_FOUND) {
 		fprintf(stderr, "SQLError reported the same diagnostic twice\n");
 		return 1;
 	}
