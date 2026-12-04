@@ -403,6 +403,8 @@ typedef struct {
 	int		col_scale;
 	unsigned char     is_long_auto;
 	unsigned char     is_uuid_auto;
+	unsigned char     ext_flags;
+	unsigned int      text_code_page;
 	MdbProperties	*props;
 	/* info needed for handling deleted/added columns */
 	int 		fixed_offset;

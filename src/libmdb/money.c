@@ -102,7 +102,7 @@ char *mdb_numeric_to_string(MdbHandle *mdb, int start, int scale, int prec) {
                memset(multiplier, 0, sizeof(multiplier));
                multiply_byte(multiplier, 256, temp, sizeof(multiplier));
        }
-       return array_to_string(product, sizeof(product), prec, neg);
+       return array_to_string(product, sizeof(product), scale, neg);
 }
 
 static int multiply_byte(unsigned char *product, int num, unsigned char *multiplier, size_t len)
