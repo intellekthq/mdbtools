@@ -23,7 +23,7 @@
 #define MIN(a,b) (a>b ? b : a)
 #endif
 
-static size_t decompress_unicode(const char *src, size_t slen, char *dst, size_t dlen) {
+static size_t decompress_unicode(MdbHandle *mdb, const char *src, size_t slen, char *dst, size_t dlen) {
 	unsigned int compress=1;
 	size_t tlen = 0;
 	while (slen > 0 && tlen < dlen) {
@@ -40,7 +40,8 @@ static size_t decompress_unicode(const char *src, size_t slen, char *dst, size_t
 			dst[tlen++] = *src++;
 			slen-=2;
 		} else { // Odd # of bytes
-			break;
+			mdb_set_read_error(mdb, MDB_READ_FORMAT_ERROR, mdb->cur_pg, "Incomplete compressed Unicode character");
+			return 0;
 		}
 	}
 	return tlen;
@@ -51,21 +52,13 @@ static size_t decompressed_to_utf8_with_iconv(MdbHandle *mdb, const char *in_ptr
 	char *out_ptr = dest;
 	size_t len_out = dlen - 1;
 
-	while (len_out) {
-		iconv(mdb->iconv_in, (ICONV_CONST char **)&in_ptr, &len_in, &out_ptr, &len_out);
-		/* 
-		 * Have seen database with odd number of bytes in UCS-2, shouldn't happen but protect against it
-		 */
-		if (!IS_JET3(mdb) && len_in<=1) {
-			//fprintf(stderr, "Detected invalid number of UCS-2 bytes\n");
-			break;
-		}
-		if (!len_in || !len_out || errno == E2BIG) break;
-		/* Don't bail if impossible conversion is encountered */
-		in_ptr += (IS_JET3(mdb)) ? 1 : 2;
-		len_in -= (IS_JET3(mdb)) ? 1 : 2;
-		*out_ptr++ = '?';
-		len_out--;
+	iconv(mdb->iconv_in, NULL, NULL, NULL, NULL);
+	if (iconv(mdb->iconv_in, (ICONV_CONST char **)&in_ptr, &len_in,
+	          &out_ptr, &len_out) == (size_t)-1 || len_in) {
+		mdb_set_read_error(mdb, MDB_READ_FORMAT_ERROR, mdb->cur_pg,
+		                  errno == E2BIG ? "Text output buffer is too small" : "Invalid text encoding");
+		dest[0] = '\0';
+		return 0;
 	}
 	dlen -= len_out + 1;
 	dest[dlen] = '\0';
@@ -228,7 +221,7 @@ mdb_unicode2ascii(MdbHandle *mdb, const char *src, size_t slen, char *dest, size
 	if (!IS_JET3(mdb) && (slen>=2)
 			&& ((src[0]&0xff)==0xff) && ((src[1]&0xff)==0xfe)) {
 		tmp = g_malloc(slen*2);
-		len_in = decompress_unicode(src + 2, slen - 2, tmp, slen * 2);
+		len_in = decompress_unicode(mdb, src + 2, slen - 2, tmp, slen * 2);
 		in_ptr = tmp;
 	} else {
 		len_in = slen;
@@ -336,10 +329,7 @@ const char*
 mdb_target_charset(MdbHandle *mdb)
 {
 #ifdef HAVE_ICONV
-	const char *iconv_code = getenv("MDBICONV");
-	if (!iconv_code)
-		iconv_code = "UTF-8";
-	return iconv_code;
+	return "UTF-8";
 #else
 	if (!IS_JET3(mdb))
 		return "ISO-8859-1";
@@ -410,20 +400,14 @@ static const char *mdb_iconv_name_from_code_page(int code_page) {
 
 void mdb_iconv_init(MdbHandle *mdb)
 {
-	const char *iconv_code;
-
-	/* check environment variable */
-	if (!(iconv_code=getenv("MDBICONV"))) {
-		iconv_code="UTF-8";
-	}
+	const char *iconv_code = "UTF-8";
 
 #ifdef HAVE_ICONV
 	if (!IS_JET3(mdb)) {
-		mdb->iconv_out = iconv_open("UCS-2LE", iconv_code);
-		mdb->iconv_in = iconv_open(iconv_code, "UCS-2LE");
+		mdb->iconv_out = iconv_open("UTF-16LE", iconv_code);
+		mdb->iconv_in = iconv_open(iconv_code, "UTF-16LE");
 	} else {
-		/* check environment variable */
-		const char *jet3_iconv_code = getenv("MDB_JET3_CHARSET");
+		const char *jet3_iconv_code = NULL;
 
 		if (!jet3_iconv_code) {
 			/* Use code page embedded in the database */
@@ -432,12 +416,15 @@ void mdb_iconv_init(MdbHandle *mdb)
 			jet3_iconv_code = mdb_iconv_name_from_code_page(mdb->f->code_page);
 		}
 		if (!jet3_iconv_code) {
-			jet3_iconv_code = "CP1252";
+			mdb_set_read_error(mdb, MDB_READ_FORMAT_ERROR, 0, "Unsupported Jet text code page");
+			return;
 		}
 
 		mdb->iconv_out = iconv_open(jet3_iconv_code, iconv_code);
 		mdb->iconv_in = iconv_open(iconv_code, jet3_iconv_code);
 	}
+	if (mdb->iconv_in == (iconv_t)-1 || mdb->iconv_out == (iconv_t)-1)
+		mdb_set_read_error(mdb, MDB_READ_FORMAT_ERROR, 0, "Cannot open the text converter");
 #elif defined(_WIN32) || defined(WIN32) || defined(_WIN64) || defined(WIN64) || defined(WINDOWS)
     mdb->locale = _create_locale(LC_CTYPE, ".65001");
 #else
