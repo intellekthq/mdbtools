@@ -1,7 +1,6 @@
 #!/bin/sh
 
-# Simple test script; run after performing
-# git clone https://github.com/mdbtools/mdbtestdata.git test
+# Extract the archive at TEST_DATA_URL in .github/workflows/build.yml into test/.
 
 set -o errexit
 set -o nounset

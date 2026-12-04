@@ -383,9 +383,9 @@ typedef struct {
 	/* MEMO/OLE readers */
 	guint32		cur_blob_pg_row;
 	int		chunk_size;
-	/* numerics only */
-	int		col_prec;
-	int		col_scale;
+	/* Legacy Jet4 and ACE NUMERIC fields. Use mdb_col_get_decimal_*(). */
+	int		col_prec; /* Declared fractional digits. */
+	int		col_scale; /* Declared total digits. */
 	unsigned char     is_long_auto;
 	unsigned char     is_uuid_auto;
 	MdbProperties	*props;
@@ -552,6 +552,14 @@ int mdb_is_system_table(MdbCatalogEntry *entry);
 const char *mdb_table_get_prop(const MdbTableDef *table, const gchar *key);
 const char *mdb_col_get_prop(const MdbColumn *col, const gchar *key);
 int mdb_col_is_shortdate(const MdbColumn *col);
+/* Declared Jet4/ACE Decimal metadata.
+ * Call before catalog reload or database close. */
+
+/* Return total digits, or -1 if unavailable. */
+int mdb_col_get_decimal_precision(const MdbColumn *col);
+
+/* Return fractional digits, or -1 if unavailable. */
+int mdb_col_get_decimal_scale(const MdbColumn *col);
 
 /* data.c */
 int mdb_bind_column_by_name(MdbTableDef *table, gchar *col_name, void *bind_ptr, int *len_ptr);
@@ -586,7 +594,8 @@ int mdb_read_next_dpg(MdbTableDef *table);
 
 /* money.c */
 char *mdb_money_to_string(MdbHandle *mdb, int start);
-char *mdb_numeric_to_string(MdbHandle *mdb, int start, int scale, int prec);
+/* Precision is ignored. */
+char *mdb_numeric_to_string(MdbHandle *mdb, int start, int precision, int scale);
 
 /* dump.c */
 void mdb_buffer_dump(const void *buf, off_t start, size_t len);
