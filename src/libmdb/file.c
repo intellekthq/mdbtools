@@ -123,7 +123,9 @@ static char *mdb_find_file(const char *file_name)
  *
  * Return value: The handle on success, NULL on failure
  */
-static MdbHandle *mdb_handle_from_stream(FILE *stream, MdbFileFlags flags) {
+static MdbHandle *mdb_handle_from_input(FILE *stream, MdbFileFlags flags,
+        MdbReadCallback read_callback, void *context, uint64_t file_size,
+        char *error, size_t error_size) {
 	MdbHandle *mdb = g_malloc0(sizeof(MdbHandle));
 	mdb_set_default_backend(mdb, "access");
     mdb_set_date_fmt(mdb, "%x %X");
@@ -140,16 +142,19 @@ static MdbHandle *mdb_handle_from_stream(FILE *stream, MdbFileFlags flags) {
 	mdb->f = g_malloc0(sizeof(MdbFile));
 	mdb->f->refs = 1;
 	mdb->f->stream = stream;
+	mdb->f->read_callback = read_callback;
+	mdb->f->read_context = context;
+	mdb->f->file_size = file_size;
 	if (flags & MDB_WRITABLE) {
 		mdb->f->writable = TRUE;
     }
 
 	if (!mdb_read_pg(mdb, 0)) {
-		// fprintf(stderr,"Couldn't read first page.\n");
-		mdb_close(mdb);
-		return NULL;
+		goto fail;
 	}
-	if (mdb->pg_buf[0] != 0) {
+	if (memcmp(mdb->pg_buf, "\0\1\0\0", 4) ||
+			(memcmp(mdb->pg_buf + 4, "Standard Jet DB", 15) &&
+			 memcmp(mdb->pg_buf + 4, "Standard ACE DB", 15))) {
 		/* Jet 3 and later files start with 00 01 00 00 "Standard Jet DB"
 		 * (or "Standard ACE DB"); the Access 1.x/2.0 files we have seen
 		 * start with 01 00 00 00 instead. */
@@ -157,8 +162,8 @@ static MdbHandle *mdb_handle_from_stream(FILE *stream, MdbFileFlags flags) {
 				mdb->pg_buf[2] == 0 && mdb->pg_buf[3] == 0)
 			fprintf(stderr, "File may be an Access 1.x/2.0 (Jet 1.x/2.x) database, "
 					"which is not supported; convert it with Access 97 or later\n");
-		mdb_close(mdb);
-		return NULL; 
+		mdb_set_read_error(mdb, MDB_READ_FORMAT_ERROR, 0, "Unsupported Access file header");
+		goto fail;
 	}
 	mdb->f->jet_version = mdb_get_byte(mdb->pg_buf, 0x14);
 	switch(mdb->f->jet_version) {
@@ -174,9 +179,8 @@ static MdbHandle *mdb_handle_from_stream(FILE *stream, MdbFileFlags flags) {
 		mdb->fmt = &MdbJet4Constants;
 		break;
 	default:
-		fprintf(stderr,"Unknown Jet version: %x\n", mdb->f->jet_version);
-		mdb_close(mdb);
-		return NULL; 
+		mdb_set_read_error(mdb, MDB_READ_FORMAT_ERROR, 0, "Unsupported Jet or ACE version");
+		goto fail;
 	}
 
 	unsigned char tmp_key[4] = { 0xC7, 0xDA, 0x39, 0x6B };
@@ -198,10 +202,8 @@ static MdbHandle *mdb_handle_from_stream(FILE *stream, MdbFileFlags flags) {
 	 * encryption, keyed by the password, which is not supported. */
 	if (mdb->f->db_key != 0 && mdb->f->jet_version != MDB_VER_JET3 &&
 			mdb->f->jet_version != MDB_VER_JET4) {
-		fprintf(stderr, "Encrypted databases in Access 2007 or later format are not supported "
-				"(remove the database password in Access to read this file)\n");
-		mdb_close(mdb);
-		return NULL;
+		mdb_set_read_error(mdb, MDB_READ_FORMAT_ERROR, 0, "Encrypted ACE databases are not supported yet");
+		goto fail;
 	}
     if (mdb->f->jet_version == MDB_VER_JET3) {
         /* JET4 needs additional masking with the DB creation date, currently unsupported */
@@ -210,8 +212,25 @@ static MdbHandle *mdb_handle_from_stream(FILE *stream, MdbFileFlags flags) {
     }
 
 	mdb_iconv_init(mdb);
+	if (mdb->read_error != MDB_READ_OK)
+		goto fail;
 
 	return mdb;
+fail:
+	if (error && error_size)
+		snprintf(error, error_size, "%s", mdb->error_message);
+	mdb_close(mdb);
+	return NULL;
+}
+
+static MdbHandle *mdb_handle_from_stream(FILE *stream, MdbFileFlags flags) {
+	return mdb_handle_from_input(stream, flags, NULL, NULL, 0, NULL, 0);
+}
+
+MdbHandle *mdb_open_callback(MdbReadCallback read_callback, void *context,
+                            uint64_t file_size, char *error, size_t error_size) {
+	return mdb_handle_from_input(NULL, MDB_NOFLAGS, read_callback, context,
+	                            file_size, error, error_size);
 }
 
 /**
@@ -376,6 +395,22 @@ static ssize_t _mdb_read_pg(MdbHandle *mdb, void *pg_buf, unsigned long pg)
 	if (mdb->read_error != MDB_READ_OK)
 		return 0;
 
+    if (mdb->f->read_callback) {
+        uint64_t position = (uint64_t)pg * mdb->fmt->pg_size;
+        if (position > mdb->f->file_size ||
+                mdb->f->file_size - position < mdb->fmt->pg_size) {
+            mdb_set_read_error(mdb, MDB_READ_IO_ERROR, pg, "Page extends past the end of the file");
+            return 0;
+        }
+        len = mdb->f->read_callback(mdb->f->read_context, pg_buf,
+                                  position, mdb->fmt->pg_size);
+        if (len != mdb->fmt->pg_size) {
+            mdb_set_read_error(mdb, MDB_READ_IO_ERROR, pg, "Cannot read the complete page");
+            return 0;
+        }
+        if (mdb->stats && mdb->stats->collect)
+            mdb->stats->pg_reads++;
+    } else {
     if (fseeko(mdb->f->stream, 0, SEEK_END) == -1) {
         mdb_set_read_error(mdb, MDB_READ_IO_ERROR, pg, "Cannot seek to the end of the file");
         return 0;
@@ -398,6 +433,7 @@ static ssize_t _mdb_read_pg(MdbHandle *mdb, void *pg_buf, unsigned long pg)
 		mdb_set_read_error(mdb, MDB_READ_IO_ERROR, pg, "Cannot read the complete page");
 		return 0;
 	}
+    }
 	/*
 	 * unencrypt the page if necessary.
 	 * it might make sense to cache the unencrypted data blocks?

@@ -264,8 +264,14 @@ typedef struct {
 	unsigned long pg_reads;
 } MdbStatistics;
 
+typedef size_t (*MdbReadCallback)(void *context, void *buffer,
+                                uint64_t offset, size_t length);
+
 typedef struct {
 	FILE        *stream;
+	MdbReadCallback read_callback;
+	void *read_context;
+	uint64_t file_size;
 	gboolean      writable;
 	guint32		jet_version;
 	guint32		db_key;
@@ -533,6 +539,8 @@ long   mdb_pg_get_int32(MdbHandle *mdb, int offset);
 float  mdb_pg_get_single(MdbHandle *mdb, int offset);
 double mdb_pg_get_double(MdbHandle *mdb, int offset);
 MdbHandle *mdb_open(const char *filename, MdbFileFlags flags);
+MdbHandle *mdb_open_callback(MdbReadCallback read_callback, void *context,
+                            uint64_t file_size, char *error, size_t error_size);
 MdbHandle *mdb_open_buffer(void *buffer, size_t len, MdbFileFlags flags);
 void mdb_close(MdbHandle *mdb);
 MdbHandle *mdb_clone_handle(MdbHandle *mdb);
