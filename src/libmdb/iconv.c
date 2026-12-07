@@ -365,7 +365,7 @@ static const char *mdb_iconv_name_from_code_page(int code_page) {
 		case 866: jet3_iconv_code="IBM866"; break;
 		case 869: jet3_iconv_code="IBM869"; break;
 		case 874: jet3_iconv_code="WINDOWS-874"; break;
-		case 932: jet3_iconv_code="SHIFT-JIS"; break;
+		case 932: jet3_iconv_code="CP932"; break;
 		case 936: jet3_iconv_code="WINDOWS-936"; break;
 		case 950: jet3_iconv_code="BIG-5"; break;
 		case 951: jet3_iconv_code="BIG5-HKSCS"; break;
@@ -395,8 +395,11 @@ static const char *mdb_iconv_name_from_code_page(int code_page) {
 		case 28597: jet3_iconv_code="ISO-8859-7"; break;
 		case 28598: jet3_iconv_code="ISO-8859-8"; break;
 		case 28599: jet3_iconv_code="ISO-8859-9"; break;
-		case 28503: jet3_iconv_code="ISO-8859-13"; break;
-		case 28505: jet3_iconv_code="ISO-8859-15"; break;
+		/* Retain the nonstandard IDs used by earlier releases. */
+		case 28503:
+		case 28603: jet3_iconv_code="ISO-8859-13"; break;
+		case 28505:
+		case 28605: jet3_iconv_code="ISO-8859-15"; break;
 		case 51932: jet3_iconv_code="EUC-JP"; break;
 		case 51936: jet3_iconv_code="EUC-CN"; break;
 		case 51949: jet3_iconv_code="EUC-KR"; break;

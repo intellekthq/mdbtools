@@ -20,6 +20,7 @@
 #include <string.h>
 #include <sql.h>
 #include <sqlext.h>
+#include "mdbtools.h"
 
 // This test requires the presence of nwind.mdb in the MDBPATH.
 // It is stored in a separate repository: https://github.com/mdbtools/mdbtestdata
@@ -38,6 +39,99 @@ SQLRETURN   retcode;
 HENV        henv;
 HDBC        hdbc;
 SQLHSTMT    hstmt;
+
+#if MDBTOOLS_H_HAVE_ICONV_H
+static int test_jet3_code_pages(void)
+{
+	static const struct {
+		int code_page;
+		const char *input;
+		const char *expected;
+		const char *charset;
+		const char *host_charset;
+	} cases[] = {
+		{ 28603, "\xc0\xc8\xc6\xcb\xc1\xd0\xd8",
+			"\xc4\x84\xc4\x8c\xc4\x98\xc4\x96\xc4\xae\xc5\xa0\xc5\xb2", NULL, NULL },
+		{ 28605, "\xa4\xa6\xa8\xb4\xb8\xbc\xbd",
+			"\xe2\x82\xac\xc5\xa0\xc5\xa1\xc5\xbd\xc5\xbe\xc5\x92\xc5\x93", NULL, NULL },
+		{ 28503, "\xc0", "\xc4\x84", NULL, NULL },
+		{ 28505, "\xa4", "\xe2\x82\xac", NULL, NULL },
+		{ 932, "\xee\xe0\xed\x95\x87\x40!", "\xe9\xab\x99\xef\xa8\x91\xe2\x91\xa0!", NULL, "CP932" },
+		{ 932, "\\~", "\\~", NULL, NULL },
+		{ 932, "\\~", "\xc2\xa5\xe2\x80\xbe", "SHIFT-JIS", "SHIFT-JIS" },
+		{ 932, "\x80", "\xe2\x82\xac", "CP1252", NULL },
+		{ 932, "\x82", "?", NULL, NULL }
+	};
+	char *output_charset = getenv("MDBICONV");
+	char *input_charset = getenv("MDB_JET3_CHARSET");
+	MdbFile file = { 0 };
+	MdbHandle mdb = { 0 };
+	char output[64];
+	size_t i;
+	int failed = 0;
+
+	printf("\nTesting Jet 3 code pages...\n");
+	if (output_charset)
+		output_charset = g_strdup(output_charset);
+	if (input_charset)
+		input_charset = g_strdup(input_charset);
+	unsetenv("MDBICONV");
+	unsetenv("MDB_JET3_CHARSET");
+	file.jet_version = MDB_VER_JET3;
+	mdb.f = &file;
+	for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		int len;
+
+		/* CP932 and SHIFT-JIS mappings differ between iconv implementations. */
+		if (cases[i].host_charset) {
+			iconv_t converter = iconv_open("UTF-8", cases[i].host_charset);
+			const char *input = cases[i].input;
+			char *out = output;
+			size_t input_left = strlen(input), output_left = sizeof(output) - 1;
+			size_t result = (size_t)-1;
+
+			if (converter != (iconv_t)-1) {
+				result = iconv(converter, (ICONV_CONST char **)&input, &input_left, &out, &output_left);
+				iconv_close(converter);
+			}
+			*out = '\0';
+			if (result == (size_t)-1 || input_left || strcmp(output, cases[i].expected) != 0) {
+				printf("Skipping code page %d case %zu: %s cannot produce the expected text.\n",
+						cases[i].code_page, i + 1, cases[i].host_charset);
+				continue;
+			}
+		}
+		if (cases[i].charset)
+			setenv("MDB_JET3_CHARSET", cases[i].charset, 1);
+		else
+			unsetenv("MDB_JET3_CHARSET");
+		file.code_page = cases[i].code_page;
+		mdb_iconv_init(&mdb);
+		if (mdb.iconv_in == (iconv_t)-1) {
+			fprintf(stderr, "Cannot initialize code page %d\n", cases[i].code_page);
+			failed = 1;
+		} else {
+			len = mdb_unicode2ascii(&mdb, cases[i].input, strlen(cases[i].input), output, sizeof(output));
+			if (len != (int)strlen(cases[i].expected) || strcmp(output, cases[i].expected) != 0) {
+				fprintf(stderr, "Wrong output for code page %d\n", cases[i].code_page);
+				failed = 1;
+			}
+		}
+		mdb_iconv_close(&mdb);
+	}
+	if (output_charset)
+		setenv("MDBICONV", output_charset, 1);
+	if (input_charset)
+		setenv("MDB_JET3_CHARSET", input_charset, 1);
+	else
+		unsetenv("MDB_JET3_CHARSET");
+	g_free(output_charset);
+	g_free(input_charset);
+	if (!failed)
+		printf("Jet 3 code page test passed.\n");
+	return failed;
+}
+#endif
 
 static void printStatementError(HSTMT hstmt, char *msg)
 {
@@ -686,6 +780,11 @@ static int test_params(HDBC hdbc, HSTMT hstmt)
 int main(int argc, char **argv)
 {
 int i;
+
+#if MDBTOOLS_H_HAVE_ICONV_H
+	if (test_jet3_code_pages())
+		return 1;
+#endif
 
 	retcode = SQLAllocEnv(&henv);
 	if (retcode != SQL_SUCCESS) {
