@@ -20,6 +20,7 @@
 #include <string.h>
 #include <sql.h>
 #include <sqlext.h>
+#include "mdbtools.h"
 
 // This test requires the presence of nwind.mdb in the MDBPATH.
 // It is stored in a separate repository: https://github.com/mdbtools/mdbtestdata
@@ -38,6 +39,75 @@ SQLRETURN   retcode;
 HENV        henv;
 HDBC        hdbc;
 SQLHSTMT    hstmt;
+
+static int test_unicode_conversion(void)
+{
+#ifdef HAVE_ICONV
+	static const struct {
+		const char *name, *charset, *stored, *text;
+		size_t stored_len;
+		int write;
+	} cases[] = {
+		{ "ASCII", "UTF-8", "a\0b\0", "ab", 4, 1 },
+		{ "BMP", "UTF-8", "\xe5\x65\xe9\0", "\xe6\x97\xa5\xc3\xa9", 4, 1 },
+		/* U+10000, U+1F680, and U+10FFFF use surrogate pairs. */
+		{ "U+10000", "UTF-8", "\0\xd8\0\xdc", "\xf0\x90\x80\x80", 4, 1 },
+		{ "U+1F680", "UTF-8", "\x3d\xd8\x80\xde", "\xf0\x9f\x9a\x80", 4, 1 },
+		{ "U+10FFFF", "UTF-8", "\xff\xdb\xff\xdf", "\xf4\x8f\xbf\xbf", 4, 1 },
+		/* Compression switches to UTF-16LE for the surrogate pair. */
+		{ "compressed", "UTF-8", "\xff\xfe" "abcdef\0\x3d\xd8\x80\xde\0z",
+			"abcdef\xf0\x9f\x9a\x80z", 15, 1 },
+		{ "isolated high surrogate", "UTF-8", "\0\xd8", "?", 2, 0 },
+		{ "isolated low surrogate", "UTF-8", "\0\xdc", "?", 2, 0 },
+		{ "high surrogate before ASCII", "UTF-8", "\0\xd8" "a\0", "?a", 4, 0 },
+		{ "target charset", "ISO-8859-1", "\xe9\0", "\xe9", 2, 1 }
+	};
+	MdbFile file = { 0 };
+	MdbHandle mdb = { 0 };
+	const char *charset = getenv("MDBICONV");
+	char *saved_charset = charset ? strdup(charset) : NULL;
+	char text[64], stored[64];
+	size_t i;
+	int len, failed = 0;
+
+	file.jet_version = MDB_VER_JET4;
+	mdb.f = &file;
+	for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		setenv("MDBICONV", cases[i].charset, 1);
+		mdb_iconv_init(&mdb);
+		if (mdb.iconv_in == (iconv_t)-1 || mdb.iconv_out == (iconv_t)-1) {
+			fprintf(stderr, "%s: cannot open text converter\n", cases[i].name);
+			failed = 1;
+		} else {
+			len = mdb_unicode2ascii(&mdb, cases[i].stored, cases[i].stored_len, text, sizeof(text));
+			if (len != (int)strlen(cases[i].text) || strcmp(text, cases[i].text) != 0) {
+				fprintf(stderr, "%s: text conversion failed\n", cases[i].name);
+				failed = 1;
+			}
+			if (cases[i].write) {
+				len = mdb_ascii2unicode(&mdb, cases[i].text, 0, stored, sizeof(stored));
+				if (len != (int)cases[i].stored_len || memcmp(stored, cases[i].stored, cases[i].stored_len) != 0) {
+					fprintf(stderr, "%s: reverse text conversion failed\n", cases[i].name);
+					failed = 1;
+				}
+			}
+		}
+		mdb_iconv_close(&mdb);
+	}
+	if (saved_charset) {
+		setenv("MDBICONV", saved_charset, 1);
+		free(saved_charset);
+	} else {
+		unsetenv("MDBICONV");
+	}
+	if (failed)
+		return 1;
+	printf("UTF-16 text conversion test passed.\n");
+#else
+	printf("Skipping UTF-16 text conversion test (iconv disabled).\n");
+#endif
+	return 0;
+}
 
 static void printStatementError(HSTMT hstmt, char *msg)
 {
@@ -686,6 +756,9 @@ static int test_params(HDBC hdbc, HSTMT hstmt)
 int main(int argc, char **argv)
 {
 int i;
+
+	if (test_unicode_conversion())
+		return 1;
 
 	retcode = SQLAllocEnv(&henv);
 	if (retcode != SQL_SUCCESS) {
