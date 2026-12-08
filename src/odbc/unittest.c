@@ -41,6 +41,22 @@ HDBC        hdbc;
 SQLHSTMT    hstmt;
 
 #if MDBTOOLS_H_HAVE_ICONV_H
+/* CP932 and SHIFT-JIS mappings differ between iconv implementations. */
+static int host_iconv_matches(const char *charset, const char *input, const char *expected)
+{
+	iconv_t converter = iconv_open("UTF-8", charset);
+	char output[64], *out = output;
+	size_t input_left = strlen(input), output_left = sizeof(output) - 1;
+	size_t result;
+
+	if (converter == (iconv_t)-1)
+		return 0;
+	result = iconv(converter, (ICONV_CONST char **)&input, &input_left, &out, &output_left);
+	iconv_close(converter);
+	*out = '\0';
+	return result != (size_t)-1 && !input_left && strcmp(output, expected) == 0;
+}
+
 static int test_jet3_code_pages(void)
 {
 	static const struct {
@@ -82,24 +98,11 @@ static int test_jet3_code_pages(void)
 	for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
 		int len;
 
-		/* CP932 and SHIFT-JIS mappings differ between iconv implementations. */
-		if (cases[i].host_charset) {
-			iconv_t converter = iconv_open("UTF-8", cases[i].host_charset);
-			const char *input = cases[i].input;
-			char *out = output;
-			size_t input_left = strlen(input), output_left = sizeof(output) - 1;
-			size_t result = (size_t)-1;
-
-			if (converter != (iconv_t)-1) {
-				result = iconv(converter, (ICONV_CONST char **)&input, &input_left, &out, &output_left);
-				iconv_close(converter);
-			}
-			*out = '\0';
-			if (result == (size_t)-1 || input_left || strcmp(output, cases[i].expected) != 0) {
-				printf("Skipping code page %d case %zu: %s cannot produce the expected text.\n",
-						cases[i].code_page, i + 1, cases[i].host_charset);
-				continue;
-			}
+		if (cases[i].host_charset &&
+				!host_iconv_matches(cases[i].host_charset, cases[i].input, cases[i].expected)) {
+			printf("Skipping code page %d case %zu: %s cannot produce the expected text.\n",
+					cases[i].code_page, i + 1, cases[i].host_charset);
+			continue;
 		}
 		if (cases[i].charset)
 			setenv("MDB_JET3_CHARSET", cases[i].charset, 1);
