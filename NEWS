@@ -1,3 +1,10 @@
+Unreleased
+==========
+
+libmdb:
+* With iconv, fix Jet 3 code page mappings for ISO-8859-13, ISO-8859-15, and CP932.
+* CP932 changes some character mappings. Set `MDB_JET3_CHARSET=SHIFT-JIS` to use the previous conversion.
+
 Version 1.0.0
 =============
 
