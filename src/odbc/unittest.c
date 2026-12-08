@@ -50,6 +50,9 @@ static int test_unicode_conversion(void)
 	} cases[] = {
 		{ "ASCII", "UTF-8", "a\0b\0", "ab", 4, 1 },
 		{ "BMP", "UTF-8", "\xe5\x65\xe9\0", "\xe6\x97\xa5\xc3\xa9", 4, 1 },
+		/* Yoshida: U+20BB7 followed by U+7530. */
+		{ "Japanese surname", "UTF-8", "\x42\xd8\xb7\xdf\x30\x75",
+			"\xf0\xa0\xae\xb7\xe7\x94\xb0", 6, 1 },
 		/* U+10000, U+1F680, and U+10FFFF use surrogate pairs. */
 		{ "U+10000", "UTF-8", "\0\xd8\0\xdc", "\xf0\x90\x80\x80", 4, 1 },
 		{ "U+1F680", "UTF-8", "\x3d\xd8\x80\xde", "\xf0\x9f\x9a\x80", 4, 1 },
