@@ -4,6 +4,10 @@ Unreleased
 libmdb:
 * Read and write supplementary Unicode characters in Jet 4 and ACE text when iconv is enabled.
 
+ODBC:
+* Read Jet 4 and ACE wide text without an intermediate narrow encoding.
+* Preserve surrogate pairs in wide result buffers and distinguish empty text from NULL.
+
 Version 1.0.0
 =============
 

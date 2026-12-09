@@ -21,6 +21,32 @@
 
 #include "mdbtools.h"
 
+static inline size_t
+mdbi_decompress_unicode(const char *src, size_t slen, char *dst, size_t dlen)
+{
+    size_t len = 0;
+    int compressed = 1;
+
+    while (slen && dlen - len >= 2) {
+        if (*src == 0) {
+            compressed = !compressed;
+            src++;
+            slen--;
+        } else if (compressed) {
+            dst[len++] = *src++;
+            dst[len++] = 0;
+            slen--;
+        } else if (slen >= 2) {
+            dst[len++] = *src++;
+            dst[len++] = *src++;
+            slen -= 2;
+        } else {
+            break;
+        }
+    }
+    return len;
+}
+
 /*
  * This header is for stuff lacking a MDB_ or mdb_ something, or functions only
  * used within mdbtools so they won't be exported to calling programs.

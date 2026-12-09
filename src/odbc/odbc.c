@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <limits.h>
 #include "mdbodbc.h"
+#include "mdbprivate.h"
 
 /** \addtogroup odbc
  *  @{
@@ -153,6 +154,66 @@ size_t _mdb_odbc_ascii2unicode(struct _hdbc* dbc, const char *_in, size_t _in_le
     }
     free(w);
     return count;
+}
+
+/* Read Jet 4 and ACE text directly into ODBC Unicode units. */
+static SQLWCHAR *
+_odbc_text_to_unicode(MdbHandle *mdb, MdbColumn *col, size_t *count)
+{
+	const unsigned char *src = mdb->pg_buf + col->cur_value_start;
+	size_t len = col->cur_value_len, i = 0, n = 0;
+	char *memo = NULL, *expanded = NULL;
+	SQLWCHAR *out;
+
+	if (col->col_type == MDB_MEMO) {
+		if (len < MDB_MEMO_OVERHEAD)
+			return NULL;
+		if (mdb_get_int32((void *)src, 0) & 0x80000000) {
+			src += MDB_MEMO_OVERHEAD;
+			len -= MDB_MEMO_OVERHEAD;
+		} else {
+			MdbColumn raw = *col;
+			size_t expected = mdb_get_int32((void *)src, 0) & 0x3fffffff;
+			raw.bind_ptr = g_malloc(mdb->bind_size < MDB_MEMO_OVERHEAD ? MDB_MEMO_OVERHEAD : mdb->bind_size);
+			memcpy(raw.bind_ptr, src, MDB_MEMO_OVERHEAD);
+			memo = mdb_ole_read_full(mdb, &raw, &len);
+			g_free(raw.bind_ptr);
+			if (!memo || len != expected) {
+				g_free(memo);
+				return NULL;
+			}
+			src = (unsigned char *)memo;
+		}
+	}
+	if (len >= 2 && src[0] == 0xff && src[1] == 0xfe) {
+		expanded = g_malloc(len * 2);
+		len = mdbi_decompress_unicode((char *)src + 2, len - 2, expanded, len * 2);
+		src = (unsigned char *)expanded;
+	}
+	out = g_malloc((len / 2 + 1) * sizeof(SQLWCHAR));
+	while (i + 1 < len) {
+		unsigned int c = mdb_get_int16((void *)src, i);
+		i += 2;
+		if (c >= 0xd800 && c <= 0xdbff && i + 1 < len &&
+				mdb_get_int16((void *)src, i) >= 0xdc00 && mdb_get_int16((void *)src, i) <= 0xdfff) {
+			unsigned int low = mdb_get_int16((void *)src, i);
+			i += 2;
+			if (sizeof(SQLWCHAR) == 2) {
+				out[n++] = c;
+				out[n++] = low;
+				continue;
+			}
+			c = 0x10000 + ((c - 0xd800) << 10) + low - 0xdc00;
+		} else if (c >= 0xd800 && c <= 0xdfff) {
+			c = '?';
+		}
+		out[n++] = c;
+	}
+	out[n] = 0;
+	g_free(expanded);
+	g_free(memo);
+	*count = n;
+	return out;
 }
 
 SQLRETURN SQL_API SQLDriverConnect(
@@ -1269,6 +1330,7 @@ _odbc_set_params(struct _hstmt *stmt)
 SQLRETURN SQL_API SQLExecute(SQLHSTMT hstmt)
 {
 	struct _hstmt *stmt = (struct _hstmt *) hstmt;
+	unsigned int i;
 
 	TRACE("SQLExecute");
    
@@ -1290,6 +1352,14 @@ SQLRETURN SQL_API SQLExecute(SQLHSTMT hstmt)
 		mdb_sql_reset(stmt->sql);
 		return SQL_ERROR;
 	} else {
+		/* SQLGetData converts ODBC results; SQL's text buffers are unused. */
+		if (stmt->sql->cur_table) {
+			for (i = 0; i < stmt->sql->cur_table->num_cols; i++) {
+				MdbColumn *col = g_ptr_array_index(stmt->sql->cur_table->columns, i);
+				col->bind_ptr = NULL;
+				col->len_ptr = NULL;
+			}
+		}
 		return SQL_SUCCESS;
 	}
 }
@@ -1922,7 +1992,7 @@ SQLRETURN SQL_API SQLGetData(
 	        }
 		return SQL_SUCCESS;
 	}
-	if (col->cur_value_len == 0) {
+	if (col->cur_value_is_null) {
 		/* When NULL data is retrieved, non-null pcbValue is
 		   required */
 		if (!pcbValue) {
@@ -2306,21 +2376,32 @@ SQLRETURN SQL_API SQLGetData(
 			}
 			char *str = NULL;
 			SQLWCHAR *wstr = NULL;
-			if (col->col_type == MDB_NUMERIC) {
-				str = mdb_numeric_to_string(mdb, col->cur_value_start,
-						col->col_scale, col->col_prec);
+			size_t len, charsize = 1;
+			if (fCType == SQL_C_WCHAR && !IS_JET3(mdb) &&
+					(col->col_type == MDB_TEXT || col->col_type == MDB_MEMO)) {
+				wstr = _odbc_text_to_unicode(mdb, col, &len);
+				if (!wstr) {
+					strcpy(stmt->sqlState, "HY000");
+					LogStatementError(stmt, "Could not read Unicode text in column %s", col->name);
+					return SQL_ERROR;
+				}
+				charsize = sizeof(SQLWCHAR);
 			} else {
-				str = mdb_col_to_string(mdb, mdb->pg_buf,
-						col->cur_value_start, col->col_type, col->cur_value_len);
-			}
-			size_t len = strlen(str);
-			size_t charsize = 1;
-			if (fCType == SQL_C_WCHAR) {
-				wstr = calloc(len+1, charsize = sizeof(SQLWCHAR));
-				len = _mdb_odbc_ascii2unicode(((struct _hstmt *)hstmt)->hdbc, str, len, wstr, len+1);
+				if (col->col_type == MDB_NUMERIC) {
+					str = mdb_numeric_to_string(mdb, col->cur_value_start,
+							col->col_scale, col->col_prec);
+				} else {
+					str = mdb_col_to_string(mdb, mdb->pg_buf,
+							col->cur_value_start, col->col_type, col->cur_value_len);
+				}
+				len = strlen(str);
+				if (fCType == SQL_C_WCHAR) {
+					wstr = calloc(len+1, charsize = sizeof(SQLWCHAR));
+					len = _mdb_odbc_ascii2unicode(((struct _hstmt *)hstmt)->hdbc, str, len, wstr, len+1);
+				}
 			}
 
-			if (stmt->pos >= len) {
+			if (stmt->pos > 0 && (size_t)stmt->pos >= len) {
 				free(wstr); wstr = NULL;
 				free(str); str = NULL;
 				return SQL_NO_DATA;
@@ -2328,15 +2409,24 @@ SQLRETURN SQL_API SQLGetData(
 			if (pcbValue) {
 				*pcbValue = (len - stmt->pos) * charsize;
 			}
-			if (cbValueMax == 0) {
+			if ((size_t)cbValueMax < charsize) {
 				free(wstr); wstr = NULL;
 				free(str); str = NULL;
+				strcpy(stmt->sqlState, "01004");
 				return SQL_SUCCESS_WITH_INFO;
 			}
 
-			const int totalCharactersRemaining = len - stmt->pos;
-			const int partsRemain = cbValueMax/charsize - 1 < totalCharactersRemaining;
-			const int charactersToReadThisPart = partsRemain ? cbValueMax/charsize - 1 : totalCharactersRemaining;
+			const size_t totalCharactersRemaining = len - stmt->pos;
+			size_t charactersToReadThisPart = cbValueMax/charsize - 1 < totalCharactersRemaining ?
+				cbValueMax/charsize - 1 : totalCharactersRemaining;
+			if (wstr && sizeof(SQLWCHAR) == 2 && charactersToReadThisPart > 0 &&
+					charactersToReadThisPart < totalCharactersRemaining &&
+					wstr[stmt->pos + charactersToReadThisPart - 1] >= 0xd800 &&
+					wstr[stmt->pos + charactersToReadThisPart - 1] <= 0xdbff &&
+					wstr[stmt->pos + charactersToReadThisPart] >= 0xdc00 &&
+					wstr[stmt->pos + charactersToReadThisPart] <= 0xdfff)
+				charactersToReadThisPart--;
+			const int partsRemain = charactersToReadThisPart < totalCharactersRemaining;
 
 			if (wstr) {
 				memcpy(rgbValue, wstr + stmt->pos, charactersToReadThisPart * sizeof(SQLWCHAR));
@@ -2354,7 +2444,7 @@ SQLRETURN SQL_API SQLGetData(
 				strcpy(stmt->sqlState, "01004"); // truncated
 				return SQL_SUCCESS_WITH_INFO;
 			}
-			stmt->pos = len;
+			stmt->pos = len ? len : 1;
 			break;
 		}
 	}

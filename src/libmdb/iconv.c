@@ -18,33 +18,11 @@
 
 #include <errno.h>
 #include "mdbtools.h"
+#include "mdbprivate.h"
 
 #ifndef MIN
 #define MIN(a,b) (a>b ? b : a)
 #endif
-
-static size_t decompress_unicode(const char *src, size_t slen, char *dst, size_t dlen) {
-	unsigned int compress=1;
-	size_t tlen = 0;
-	while (slen > 0 && tlen < dlen) {
-		if (*src == 0) {
-			compress = (compress) ? 0 : 1;
-			src++;
-			slen--;
-		} else if (compress) {
-			dst[tlen++] = *src++;
-			dst[tlen++] = 0;
-			slen--;
-		} else if (slen >= 2){
-			dst[tlen++] = *src++;
-			dst[tlen++] = *src++;
-			slen-=2;
-		} else { // Odd # of bytes
-			break;
-		}
-	}
-	return tlen;
-}
 
 #ifdef HAVE_ICONV
 static size_t decompressed_to_utf8_with_iconv(MdbHandle *mdb, const char *in_ptr, size_t len_in, char *dest, size_t dlen) {
@@ -228,7 +206,7 @@ mdb_unicode2ascii(MdbHandle *mdb, const char *src, size_t slen, char *dest, size
 	if (!IS_JET3(mdb) && (slen>=2)
 			&& ((src[0]&0xff)==0xff) && ((src[1]&0xff)==0xfe)) {
 		tmp = g_malloc(slen*2);
-		len_in = decompress_unicode(src + 2, slen - 2, tmp, slen * 2);
+		len_in = mdbi_decompress_unicode(src + 2, slen - 2, tmp, slen * 2);
 		in_ptr = tmp;
 	} else {
 		len_in = slen;
