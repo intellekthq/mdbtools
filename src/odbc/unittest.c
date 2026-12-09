@@ -21,6 +21,7 @@
 #include <sql.h>
 #include <sqlext.h>
 #include "mdbtools.h"
+#include "mdbodbc.h"
 
 // This test requires the presence of nwind.mdb in the MDBPATH.
 // It is stored in a separate repository: https://github.com/mdbtools/mdbtestdata
@@ -125,6 +126,142 @@ static void printStatementError(HSTMT hstmt, char *msg)
 
 	fprintf(stderr,"%s\n%s\n%s\n",msg,
 		szSqlState, szErrorMsg);
+}
+
+static int test_wide_text(void)
+{
+	static const struct {
+		const char *name, *stored;
+		size_t len, count16, count32;
+		unsigned int wide16[5], wide32[5];
+	} cases[] = {
+		{ "ASCII", "a\0b\0", 4, 2, 2, { 'a', 'b' }, { 'a', 'b' } },
+		{ "BMP", "\xe5\x65\xe9\0", 4, 2, 2, { 0x65e5, 0xe9 }, { 0x65e5, 0xe9 } },
+		/* Yoshida: U+20BB7 followed by U+7530. */
+		{ "surname", "\x42\xd8\xb7\xdf\x30\x75", 6, 3, 2,
+			{ 0xd842, 0xdfb7, 0x7530 }, { 0x20bb7, 0x7530 } },
+		/* ASCII X, then Yoshida in uncompressed mode. */
+		{ "compressed surname", "\xff\xfeX\0\x42\xd8\xb7\xdf\x30\x75", 10, 4, 3,
+			{ 'X', 0xd842, 0xdfb7, 0x7530 }, { 'X', 0x20bb7, 0x7530 } },
+		{ "U+10FFFF", "\xff\xdb\xff\xdf", 4, 2, 1,
+			{ 0xdbff, 0xdfff }, { 0x10ffff } },
+		{ "unpaired surrogate", "\0\xd8", 2, 1, 1, { '?' }, { '?' } },
+		{ "empty", "", 0, 0, 0, { 0 }, { 0 } }
+	};
+	MdbFile file = { 0 };
+	MdbHandle mdb = { 0 };
+	MdbSQL sql = { 0 };
+	MdbSQLColumn sqlcol = { 0 };
+	MdbTableDef table = { 0 };
+	MdbColumn col = { 0 };
+	struct _hstmt stmt = { 0 };
+	HENV env;
+	HDBC dbc;
+	const char *charset = getenv("MDBICONV");
+	char *saved_charset = charset ? strdup(charset) : NULL;
+	size_t i, j, count;
+	SQLLEN ind;
+	SQLWCHAR out[8], joined[8];
+	SQLRETURN ret;
+	int type, failed = 0;
+
+	if (SQLAllocEnv(&env) != SQL_SUCCESS || SQLAllocConnect(env, &dbc) != SQL_SUCCESS)
+		return 1;
+	/* Wide fetches must not pass through the client's ASCII charset. */
+	setenv("MDBICONV", "ASCII", 1);
+	file.jet_version = MDB_VER_JET4;
+	mdb.f = &file;
+	mdb.bind_size = MDB_BIND_SIZE;
+	mdb_iconv_init(&mdb);
+	sql.mdb = &mdb;
+	sql.columns = g_ptr_array_new();
+	g_ptr_array_add(sql.columns, &sqlcol);
+	sql.num_columns = 1;
+	sql.cur_table = &table;
+	sqlcol.col = &col;
+	stmt.sql = &sql;
+	stmt.hdbc = (struct _hdbc *)dbc;
+	col.cur_value_start = 32;
+	snprintf(col.name, sizeof(col.name), "sample");
+
+	for (type = 0; type < 2; type++) {
+		col.col_type = type ? MDB_MEMO : MDB_TEXT;
+		for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+			const unsigned int *expected = sizeof(SQLWCHAR) == 2 ? cases[i].wide16 : cases[i].wide32;
+			count = sizeof(SQLWCHAR) == 2 ? cases[i].count16 : cases[i].count32;
+			col.cur_value_len = cases[i].len;
+			if (type) {
+				mdb_put_int32(mdb.pg_buf, 32, 0x80000000 | cases[i].len);
+				memcpy(mdb.pg_buf + 32 + MDB_MEMO_OVERHEAD, cases[i].stored, cases[i].len);
+				col.cur_value_len += MDB_MEMO_OVERHEAD;
+			} else {
+				memcpy(mdb.pg_buf + 32, cases[i].stored, cases[i].len);
+			}
+			stmt.pos = stmt.icol = 0;
+			ret = SQLGetData(&stmt, 1, SQL_C_WCHAR, out, 0, &ind);
+			if (ret != SQL_SUCCESS_WITH_INFO || ind != (SQLLEN)(count * sizeof(SQLWCHAR)))
+				failed = 1;
+			out[0] = 0x5a5a;
+			ret = SQLGetData(&stmt, 1, SQL_C_WCHAR, out, 1, &ind);
+			if (ret != SQL_SUCCESS_WITH_INFO || out[0] != 0x5a5a)
+				failed = 1;
+			ret = SQLGetData(&stmt, 1, SQL_C_WCHAR, out, (count + 1) * sizeof(SQLWCHAR), &ind);
+			if (ret != SQL_SUCCESS || ind != (SQLLEN)(count * sizeof(SQLWCHAR)) || out[count])
+				failed = 1;
+			for (j = 0; j < count; j++) {
+				if (out[j] != expected[j])
+					failed = 1;
+			}
+			if (SQLGetData(&stmt, 1, SQL_C_WCHAR, out, sizeof(out), &ind) != SQL_NO_DATA)
+				failed = 1;
+			stmt.pos = stmt.icol = 0;
+			j = 0;
+			do {
+				size_t part = 0;
+				ret = SQLGetData(&stmt, 1, SQL_C_WCHAR, out, 3 * sizeof(SQLWCHAR), &ind);
+				while (part < 3 && out[part])
+					part++;
+				if (part > 2 || j + part > count || (ret != SQL_SUCCESS && ret != SQL_SUCCESS_WITH_INFO) ||
+						(ret == SQL_SUCCESS_WITH_INFO && part == 0) ||
+						(sizeof(SQLWCHAR) == 2 && part && out[part - 1] >= 0xd800 && out[part - 1] <= 0xdbff)) {
+					failed = 1;
+					break;
+				}
+				memcpy(joined + j, out, part * sizeof(SQLWCHAR));
+				j += part;
+			} while (ret == SQL_SUCCESS_WITH_INFO && j < count);
+			if (j != count)
+				failed = 1;
+			for (j = 0; j < count; j++) {
+				if (joined[j] != expected[j])
+					failed = 1;
+			}
+			if (failed) {
+				fprintf(stderr, "Wide text fetch failed: %s, type %d\n", cases[i].name, col.col_type);
+				goto done;
+			}
+		}
+	}
+	col.cur_value_is_null = 1;
+	stmt.pos = stmt.icol = 0;
+	out[0] = 0x5a5a;
+	if (SQLGetData(&stmt, 1, SQL_C_WCHAR, out, sizeof(out), &ind) != SQL_SUCCESS ||
+			ind != SQL_NULL_DATA || out[0] != 0x5a5a)
+		failed = 1;
+done:
+	g_ptr_array_free(sql.columns, TRUE);
+	mdb_iconv_close(&mdb);
+	SQLFreeConnect(dbc);
+	SQLFreeEnv(env);
+	if (saved_charset) {
+		setenv("MDBICONV", saved_charset, 1);
+		free(saved_charset);
+	} else {
+		unsetenv("MDBICONV");
+	}
+	if (!failed)
+		printf("Wide text fetch test passed.\n");
+	return failed;
 }
 
 
@@ -491,6 +628,7 @@ static int check_sqlstate(HSTMT hstmt, const char *what, const char *expected)
 static int test_exact_numeric_conversions(HSTMT hstmt)
 {
 	SQLCHAR buf[4];
+	SQLCHAR state[6];
 	SQL_NUMERIC_STRUCT ns;
 	SQLLEN ind, disp = 0;
 	double d = 0;
@@ -528,7 +666,7 @@ static int test_exact_numeric_conversions(HSTMT hstmt)
 		fprintf(stderr, "SQL_C_SBIGINT: %d, expected 21\n", (int)big);
 		return 1;
 	}
-	SQLError(SQL_NULL_HENV, SQL_NULL_HDBC, hstmt, buf, NULL, NULL, 0, NULL);
+	SQLError(SQL_NULL_HENV, SQL_NULL_HDBC, hstmt, state, NULL, NULL, 0, NULL);
 
 	if (fetch_price(hstmt))
 		return 1;
@@ -562,7 +700,7 @@ static int test_exact_numeric_conversions(HSTMT hstmt)
 	}
 	if (check_sqlstate(hstmt, "SQL_C_CHAR into 4 bytes", "01004"))
 		return 1;
-	if (SQLError(SQL_NULL_HENV, SQL_NULL_HDBC, hstmt, buf, NULL, NULL, 0, NULL) != SQL_NO_DATA_FOUND) {
+	if (SQLError(SQL_NULL_HENV, SQL_NULL_HDBC, hstmt, state, NULL, NULL, 0, NULL) != SQL_NO_DATA_FOUND) {
 		fprintf(stderr, "SQLError reported the same diagnostic twice\n");
 		return 1;
 	}
@@ -761,6 +899,8 @@ int main(int argc, char **argv)
 int i;
 
 	if (test_unicode_conversion())
+		return 1;
+	if (test_wide_text())
 		return 1;
 
 	retcode = SQLAllocEnv(&henv);
