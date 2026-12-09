@@ -311,6 +311,28 @@ done:
 	return failed;
 }
 
+static int test_ole_fetch(HSTMT hstmt)
+{
+	SQLCHAR data[11000];
+	SQLLEN len;
+	SQLFreeStmt(hstmt, SQL_CLOSE);
+	SQLFreeStmt(hstmt, SQL_UNBIND);
+	if (SQLExecDirect(hstmt, (SQLCHAR *)"SELECT Picture FROM Categories WHERE CategoryID = 1", SQL_NTS) != SQL_SUCCESS ||
+			SQLFetch(hstmt) != SQL_SUCCESS)
+		return 1;
+	/* The Beverages picture contains 10,746 bytes and starts with this OLE header. */
+	if (SQLGetData(hstmt, 1, SQL_C_BINARY, data, sizeof(data), &len) != SQL_SUCCESS ||
+			len != 10746 || memcmp(data, "\x15\x1c\x2f\0", 4)) {
+		fprintf(stderr, "OLE result fetch failed\n");
+		return 1;
+	}
+	if (SQLGetData(hstmt, 1, SQL_C_BINARY, data, sizeof(data), &len) != SQL_NO_DATA)
+		return 1;
+	SQLFreeStmt(hstmt, SQL_CLOSE);
+	printf("OLE result fetch test passed.\n");
+	return 0;
+}
+
 
 static int expect_state(HSTMT hstmt, SQLRETURN ret, SQLRETURN expected_ret,
 		const char *expected_state, const char *what)
@@ -1214,6 +1236,8 @@ int i;
 		return 1;
 
 	if (test_params(hdbc, hstmt))
+		return 1;
+	if (test_ole_fetch(hstmt))
 		return 1;
 
 	return 0;

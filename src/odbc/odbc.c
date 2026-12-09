@@ -1426,10 +1426,12 @@ SQLRETURN SQL_API SQLExecute(SQLHSTMT hstmt)
 		mdb_sql_reset(stmt->sql);
 		return SQL_ERROR;
 	} else {
-		/* SQLGetData converts ODBC results; SQL's text buffers are unused. */
+		/* ODBC converts results on demand. OLE reads still need their bound headers. */
 		if (stmt->sql->cur_table) {
 			for (i = 0; i < stmt->sql->cur_table->num_cols; i++) {
 				MdbColumn *col = g_ptr_array_index(stmt->sql->cur_table->columns, i);
+				if (col->col_type == MDB_OLE)
+					continue;
 				col->bind_ptr = NULL;
 				col->len_ptr = NULL;
 			}
