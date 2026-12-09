@@ -7,6 +7,7 @@ libmdb:
 ODBC:
 * Read Jet 4 and ACE wide text without an intermediate narrow encoding.
 * Preserve surrogate pairs in wide result buffers and distinguish empty text from NULL.
+* Reject malformed UTF-16 and incomplete compressed text in wide ODBC reads.
 
 Version 1.0.0
 =============

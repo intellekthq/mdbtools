@@ -21,10 +21,13 @@
 
 #include "mdbtools.h"
 
+/* Expand Access Unicode compression into UTF-16LE. Zero switches between one-byte and two-byte input.
+ * If consumed is non-NULL, set *consumed to the number of input bytes read. */
 static inline size_t
-mdbi_decompress_unicode(const char *src, size_t slen, char *dst, size_t dlen)
+decompress_unicode(const char *src, size_t slen, char *dst, size_t dlen, size_t *consumed)
 {
     size_t len = 0;
+    size_t input_len = slen;
     int compressed = 1;
 
     while (slen && dlen - len >= 2) {
@@ -44,6 +47,8 @@ mdbi_decompress_unicode(const char *src, size_t slen, char *dst, size_t dlen)
             break;
         }
     }
+    if (consumed)
+        *consumed = input_len - slen;
     return len;
 }
 

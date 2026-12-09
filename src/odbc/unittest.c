@@ -134,6 +134,7 @@ static int test_wide_text(void)
 		const char *name, *stored;
 		size_t len, count16, count32;
 		unsigned int wide16[5], wide32[5];
+		int invalid;
 	} cases[] = {
 		{ "ASCII", "a\0b\0", 4, 2, 2, { 'a', 'b' }, { 'a', 'b' } },
 		{ "BMP", "\xe5\x65\xe9\0", 4, 2, 2, { 0x65e5, 0xe9 }, { 0x65e5, 0xe9 } },
@@ -145,8 +146,14 @@ static int test_wide_text(void)
 			{ 'X', 0xd842, 0xdfb7, 0x7530 }, { 'X', 0x20bb7, 0x7530 } },
 		{ "U+10FFFF", "\xff\xdb\xff\xdf", 4, 2, 1,
 			{ 0xdbff, 0xdfff }, { 0x10ffff } },
-		{ "unpaired surrogate", "\0\xd8", 2, 1, 1, { '?' }, { '?' } },
-		{ "empty", "", 0, 0, 0, { 0 }, { 0 } }
+		{ "empty", "", 0, 0, 0, { 0 }, { 0 } },
+		{ "unpaired high surrogate", "\0\xd8", 2, 0, 0, { 0 }, { 0 }, 1 },
+		{ "unpaired low surrogate", "\0\xdc", 2, 0, 0, { 0 }, { 0 }, 1 },
+		{ "high surrogate before ASCII", "\0\xd8" "a\0", 4, 0, 0, { 0 }, { 0 }, 1 },
+		{ "odd byte count", "a\0b", 3, 0, 0, { 0 }, { 0 }, 1 },
+		/* The zero switches compression off, but the final UTF-16 unit is incomplete. */
+		{ "truncated compression", "\xff\xfeX\0\x42", 5, 0, 0, { 0 }, { 0 }, 1 },
+		{ "compressed unpaired surrogate", "\xff\xfe\0\x42\xd8", 5, 0, 0, { 0 }, { 0 }, 1 }
 	};
 	MdbFile file = { 0 };
 	MdbHandle mdb = { 0 };
@@ -198,6 +205,17 @@ static int test_wide_text(void)
 				memcpy(mdb.pg_buf + 32, cases[i].stored, cases[i].len);
 			}
 			stmt.pos = stmt.icol = 0;
+			if (cases[i].invalid) {
+				out[0] = 0x5a5a;
+				ind = -123;
+				ret = SQLGetData(&stmt, 1, SQL_C_WCHAR, out, sizeof(out), &ind);
+				if (ret != SQL_ERROR || out[0] != 0x5a5a || ind != -123) {
+					fprintf(stderr, "Malformed text was accepted: %s, type %d\n", cases[i].name, col.col_type);
+					failed = 1;
+					goto done;
+				}
+				continue;
+			}
 			ret = SQLGetData(&stmt, 1, SQL_C_WCHAR, out, 0, &ind);
 			if (ret != SQL_SUCCESS_WITH_INFO || ind != (SQLLEN)(count * sizeof(SQLWCHAR)))
 				failed = 1;
@@ -205,6 +223,11 @@ static int test_wide_text(void)
 			ret = SQLGetData(&stmt, 1, SQL_C_WCHAR, out, 1, &ind);
 			if (ret != SQL_SUCCESS_WITH_INFO || out[0] != 0x5a5a)
 				failed = 1;
+			if (count) {
+				ret = SQLGetData(&stmt, 1, SQL_C_WCHAR, out, sizeof(SQLWCHAR), &ind);
+				if (ret != SQL_SUCCESS_WITH_INFO || out[0] || stmt.pos != 0)
+					failed = 1;
+			}
 			ret = SQLGetData(&stmt, 1, SQL_C_WCHAR, out, (count + 1) * sizeof(SQLWCHAR), &ind);
 			if (ret != SQL_SUCCESS || ind != (SQLLEN)(count * sizeof(SQLWCHAR)) || out[count])
 				failed = 1;
@@ -221,7 +244,8 @@ static int test_wide_text(void)
 				ret = SQLGetData(&stmt, 1, SQL_C_WCHAR, out, 3 * sizeof(SQLWCHAR), &ind);
 				while (part < 3 && out[part])
 					part++;
-				if (part > 2 || j + part > count || (ret != SQL_SUCCESS && ret != SQL_SUCCESS_WITH_INFO) ||
+				if (part > 2 || j + part > count || ind != (SQLLEN)((count - j) * sizeof(SQLWCHAR)) ||
+						(ret != SQL_SUCCESS && ret != SQL_SUCCESS_WITH_INFO) ||
 						(ret == SQL_SUCCESS_WITH_INFO && part == 0) ||
 						(sizeof(SQLWCHAR) == 2 && part && out[part - 1] >= 0xd800 && out[part - 1] <= 0xdbff)) {
 					failed = 1;
@@ -232,9 +256,11 @@ static int test_wide_text(void)
 			} while (ret == SQL_SUCCESS_WITH_INFO && j < count);
 			if (j != count)
 				failed = 1;
-			for (j = 0; j < count; j++) {
-				if (joined[j] != expected[j])
-					failed = 1;
+			else {
+				for (j = 0; j < count; j++) {
+					if (joined[j] != expected[j])
+						failed = 1;
+				}
 			}
 			if (failed) {
 				fprintf(stderr, "Wide text fetch failed: %s, type %d\n", cases[i].name, col.col_type);
@@ -242,6 +268,27 @@ static int test_wide_text(void)
 			}
 		}
 	}
+	/* Reject field positions and lengths outside the page buffer. */
+	col.col_type = MDB_TEXT;
+	col.cur_value_start = -1;
+	col.cur_value_len = 2;
+	if (SQLGetData(&stmt, 1, SQL_C_WCHAR, out, sizeof(out), &ind) != SQL_ERROR)
+		failed = 1;
+	col.cur_value_start = sizeof(mdb.pg_buf) - 1;
+	if (SQLGetData(&stmt, 1, SQL_C_WCHAR, out, sizeof(out), &ind) != SQL_ERROR)
+		failed = 1;
+	col.cur_value_start = 32;
+	col.cur_value_len = -1;
+	if (SQLGetData(&stmt, 1, SQL_C_WCHAR, out, sizeof(out), &ind) != SQL_ERROR)
+		failed = 1;
+	col.col_type = MDB_MEMO;
+	col.cur_value_len = 0;
+	stmt.pos = stmt.icol = 0;
+	if (SQLGetData(&stmt, 1, SQL_C_WCHAR, out, sizeof(out), &ind) != SQL_SUCCESS || ind != 0 || out[0])
+		failed = 1;
+	col.cur_value_len = MDB_MEMO_OVERHEAD - 1;
+	if (SQLGetData(&stmt, 1, SQL_C_WCHAR, out, sizeof(out), &ind) != SQL_ERROR)
+		failed = 1;
 	col.cur_value_is_null = 1;
 	stmt.pos = stmt.icol = 0;
 	out[0] = 0x5a5a;

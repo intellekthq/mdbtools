@@ -16,11 +16,15 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
  */
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
 #include <sql.h>
 #include <sqlext.h>
 #include <string.h>
 #include <stdio.h>
 #include <limits.h>
+#include <stdint.h>
 #include "mdbodbc.h"
 #include "mdbprivate.h"
 
@@ -156,63 +160,133 @@ size_t _mdb_odbc_ascii2unicode(struct _hdbc* dbc, const char *_in, size_t _in_le
     return count;
 }
 
-/* Read Jet 4 and ACE text directly into ODBC Unicode units. */
+/* Convert complete UTF-16LE input. Reject malformed sequences. */
 static SQLWCHAR *
-_odbc_text_to_unicode(MdbHandle *mdb, MdbColumn *col, size_t *count)
+_odbc_utf16_to_sqlwchar(const char *src, size_t len, size_t *count)
 {
-	const unsigned char *src = mdb->pg_buf + col->cur_value_start;
-	size_t len = col->cur_value_len, i = 0, n = 0;
-	char *memo = NULL, *expanded = NULL;
 	SQLWCHAR *out;
+	size_t n = 0;
 
-	if (col->col_type == MDB_MEMO) {
-		if (len < MDB_MEMO_OVERHEAD)
-			return NULL;
-		if (mdb_get_int32((void *)src, 0) & 0x80000000) {
-			src += MDB_MEMO_OVERHEAD;
-			len -= MDB_MEMO_OVERHEAD;
-		} else {
-			MdbColumn raw = *col;
-			size_t expected = mdb_get_int32((void *)src, 0) & 0x3fffffff;
-			raw.bind_ptr = g_malloc(mdb->bind_size < MDB_MEMO_OVERHEAD ? MDB_MEMO_OVERHEAD : mdb->bind_size);
-			memcpy(raw.bind_ptr, src, MDB_MEMO_OVERHEAD);
-			memo = mdb_ole_read_full(mdb, &raw, &len);
-			g_free(raw.bind_ptr);
-			if (!memo || len != expected) {
-				g_free(memo);
-				return NULL;
-			}
-			src = (unsigned char *)memo;
-		}
-	}
-	if (len >= 2 && src[0] == 0xff && src[1] == 0xfe) {
-		expanded = g_malloc(len * 2);
-		len = mdbi_decompress_unicode((char *)src + 2, len - 2, expanded, len * 2);
-		src = (unsigned char *)expanded;
-	}
-	out = g_malloc((len / 2 + 1) * sizeof(SQLWCHAR));
-	while (i + 1 < len) {
+	if (len % 2 || (sizeof(SQLWCHAR) != 2 && sizeof(SQLWCHAR) != 4) ||
+			len / 2 > SIZE_MAX / sizeof(SQLWCHAR) - 1)
+		return NULL;
+	out = malloc((len / 2 + 1) * sizeof(SQLWCHAR));
+	if (!out)
+		return NULL;
+#ifdef HAVE_ICONV
+	/* SQLWCHAR can differ from wchar_t. Select its width and the host byte order. */
+	const SQLWCHAR endian = 1;
+	const int little_endian = *(const unsigned char *)&endian;
+	const char *encoding = sizeof(SQLWCHAR) == 2 ?
+		(little_endian ? "UTF-16LE" : "UTF-16BE") :
+		(little_endian ? "UTF-32LE" : "UTF-32BE");
+	iconv_t cd = iconv_open(encoding, "UTF-16LE");
+	ICONV_CONST char *in = (ICONV_CONST char *)src;
+	char *dest = (char *)out;
+	size_t left = len, space = len / 2 * sizeof(SQLWCHAR), result;
+
+	if (cd == (iconv_t)-1)
+		goto invalid;
+	result = iconv(cd, &in, &left, &dest, &space);
+	iconv_close(cd);
+	if (result == (size_t)-1 || left || space % sizeof(SQLWCHAR))
+		goto invalid;
+	n = (dest - (char *)out) / sizeof(SQLWCHAR);
+#elif defined(_WIN32)
+	/* Windows uses UTF-16LE. Validate with Win32, then retain the code units. */
+	if (sizeof(SQLWCHAR) != sizeof(WCHAR) || len / 2 > INT_MAX)
+		goto invalid;
+	memcpy(out, src, len);
+	if (len && !WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
+			(const WCHAR *)out, (int)(len / 2), NULL, 0, NULL, NULL))
+		goto invalid;
+	n = len / 2;
+#else
+	/* Portable fallback for builds without iconv or Win32. */
+	size_t i;
+	for (i = 0; i < len; i += 2) {
 		unsigned int c = mdb_get_int16((void *)src, i);
-		i += 2;
-		if (c >= 0xd800 && c <= 0xdbff && i + 1 < len &&
-				mdb_get_int16((void *)src, i) >= 0xdc00 && mdb_get_int16((void *)src, i) <= 0xdfff) {
-			unsigned int low = mdb_get_int16((void *)src, i);
+		if (c >= 0xd800 && c <= 0xdbff) {
+			unsigned int low;
+			if (i + 3 >= len)
+				goto invalid;
+			low = mdb_get_int16((void *)src, i + 2);
+			if (low < 0xdc00 || low > 0xdfff)
+				goto invalid;
 			i += 2;
+			/* Keep UTF-16 pairs, or combine them for a UTF-32 destination. */
 			if (sizeof(SQLWCHAR) == 2) {
 				out[n++] = c;
 				out[n++] = low;
 				continue;
 			}
 			c = 0x10000 + ((c - 0xd800) << 10) + low - 0xdc00;
-		} else if (c >= 0xd800 && c <= 0xdfff) {
-			c = '?';
+		} else if (c >= 0xdc00 && c <= 0xdfff) {
+			goto invalid;
 		}
 		out[n++] = c;
 	}
+#endif
 	out[n] = 0;
-	g_free(expanded);
-	g_free(memo);
 	*count = n;
+	return out;
+invalid:
+	free(out);
+	return NULL;
+}
+
+/* Read stored Text or Memo bytes before character conversion. */
+static SQLWCHAR *
+_odbc_text_to_unicode(MdbHandle *mdb, MdbColumn *col, size_t *count)
+{
+	const unsigned char *src;
+	size_t len = col->cur_value_len;
+	char *memo = NULL, *expanded = NULL;
+	SQLWCHAR *out = NULL;
+
+	if ((size_t)col->cur_value_start > sizeof(mdb->pg_buf) ||
+			len > sizeof(mdb->pg_buf) - (size_t)col->cur_value_start)
+		return NULL;
+	src = mdb->pg_buf + col->cur_value_start;
+	if (col->col_type == MDB_MEMO && len) {
+		if (len < MDB_MEMO_OVERHEAD)
+			return NULL;
+		/* The high bit marks inline data; the low 30 bits hold its byte length. */
+		if (mdb_get_int32((void *)src, 0) & 0x80000000) {
+			src += MDB_MEMO_OVERHEAD;
+			len -= MDB_MEMO_OVERHEAD;
+		} else {
+			MdbColumn raw = *col;
+			size_t expected = mdb_get_int32((void *)src, 0) & 0x3fffffff;
+			/* Keep the column's cursor unchanged when SQLGetData reads another chunk. */
+			raw.bind_ptr = malloc(mdb->bind_size < MDB_MEMO_OVERHEAD ? MDB_MEMO_OVERHEAD : mdb->bind_size);
+			if (!raw.bind_ptr)
+				return NULL;
+			memcpy(raw.bind_ptr, src, MDB_MEMO_OVERHEAD);
+			memo = mdb_ole_read_full(mdb, &raw, &len);
+			free(raw.bind_ptr);
+			if (!memo || len != expected) {
+				free(memo);
+				return NULL;
+			}
+			src = (unsigned char *)memo;
+		}
+	}
+	/* FF FE marks Access compression. Each input byte can expand to two bytes. */
+	if (len >= 2 && src[0] == 0xff && src[1] == 0xfe) {
+		size_t consumed, input_len = len - 2;
+		expanded = malloc(len * 2);
+		if (!expanded)
+			goto done;
+		len = decompress_unicode((char *)src + 2, input_len, expanded, len * 2, &consumed);
+		if (consumed != input_len)
+			goto done;
+		src = (unsigned char *)expanded;
+	}
+	out = _odbc_utf16_to_sqlwchar((char *)src, len, count);
+done:
+	free(expanded);
+	free(memo);
 	return out;
 }
 
@@ -2419,6 +2493,7 @@ SQLRETURN SQL_API SQLGetData(
 			const size_t totalCharactersRemaining = len - stmt->pos;
 			size_t charactersToReadThisPart = cbValueMax/charsize - 1 < totalCharactersRemaining ?
 				cbValueMax/charsize - 1 : totalCharactersRemaining;
+			/* Keep each surrogate pair in one output chunk. */
 			if (wstr && sizeof(SQLWCHAR) == 2 && charactersToReadThisPart > 0 &&
 					charactersToReadThisPart < totalCharactersRemaining &&
 					wstr[stmt->pos + charactersToReadThisPart - 1] >= 0xd800 &&
