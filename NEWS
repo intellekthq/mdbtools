@@ -3,11 +3,15 @@ Unreleased
 
 libmdb:
 * Read and write supplementary Unicode characters in Jet 4 and ACE text when iconv is enabled.
+* Handle allocation failures and all 30 length bits in multi-page Memo and OLE reads.
 
 ODBC:
 * Read Jet 4 and ACE wide text without an intermediate narrow encoding.
 * Preserve surrogate pairs in wide result buffers and distinguish empty text from NULL.
 * Reject malformed UTF-16 and incomplete compressed text in wide ODBC reads.
+* Cache converted wide values across partial SQLGetData reads.
+* Preserve NULL metadata and reset read positions before each row.
+* Require one C target type during partial text reads (SQLSTATE 07006).
 
 Version 1.0.0
 =============

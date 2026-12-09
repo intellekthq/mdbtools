@@ -1681,16 +1681,20 @@ takes an override from the environment variable MDB_JET3_CHARSET.  Note that
 windows-1252 leaves 0x81, 0x8D, 0x8F, 0x90 and 0x9D undefined, so a file which
 stores one of those bytes has text no unicode charset round trips.
 
-In Jet4, the encoding can be either little-endian UCS-2, or a special
+In Jet4, the encoding can be either UTF-16LE, or a special
 compressed form of it.  This compressed format begins with 0xff 0xfe.
 The string then starts in compressed mode, where characters with 0x00 for the
 most-significant byte do not encode it.  In the compressed format, a 0x00 byte
 signals a change from compressed mode to uncompressed mode, or from
 uncompressed mode back to compressed mode.  The string may end in either mode.
-Note that a string containing any character 0x##00 (UCS-2) will not be
+Note that a string containing any UTF-16 code unit 0x##00 will not be
 compressed.  Also, the string will only be compressed if it really does make
-the string shorter as compared to uncompressed UCS-2.
+the string shorter as compared to uncompressed UTF-16LE.
 
 Programs that use mdbtools libraries will receive strings encoded in UTF-8 by
 default.  This default can by overridden by setting the environment variable
 MDBICONV to the desired encoding.
+
+After SQLGetData returns a partial value, keep the C target type. A change
+returns SQLSTATE 07006. For Text and Memo, SQL_C_DEFAULT and SQL_C_CHAR
+select the same C target type.

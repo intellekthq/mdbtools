@@ -760,7 +760,7 @@ mdb_ole_read(MdbHandle *mdb, MdbColumn *col, void *ole_ptr, size_t chunk_size)
 				mdb_buffer_dump(col->bind_ptr, 0, 16);
 		}
 		return len;
-	} else if ((ole_len & 0xf0000000) == 0) {
+	} else if ((ole_len & 0xc0000000) == 0) {
 		col->cur_blob_pg_row = mdb_get_int32(ole_ptr, 4);
 		mdb_debug(MDB_DEBUG_OLE,"ole row = %d ole pg = %ld",
 			col->cur_blob_pg_row & 0xff,
@@ -801,6 +801,10 @@ mdb_ole_read_full(MdbHandle *mdb, MdbColumn *col, size_t *size)
 	size_t result_buffer_size = OLE_BUFFER_SIZE;
 	size_t len, pos, ole_len;
 
+	if (size)
+		*size = 0;
+	if (!result)
+		return NULL;
 	memcpy(ole_ptr, col->bind_ptr, MDB_MEMO_OVERHEAD);
 	/* Stop at the declared length so that an LVAL chain pointing
 	 * back to itself can't grow the buffer forever */

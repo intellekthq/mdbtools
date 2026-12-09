@@ -63,6 +63,10 @@ struct _hstmt {
     char sqlState[6];
     char *ole_str;
     size_t ole_len;
+	SQLWCHAR *wide_text;
+	size_t wide_text_len;
+	SQLSMALLINT text_type;
+	int text_done;
 	struct _sql_bind_info *bind_head;
 	int rows_affected;
 	int icol; /* SQLGetData: last column */

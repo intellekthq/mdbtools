@@ -138,6 +138,9 @@ static int test_wide_text(void)
 	} cases[] = {
 		{ "ASCII", "a\0b\0", 4, 2, 2, { 'a', 'b' }, { 'a', 'b' } },
 		{ "BMP", "\xe5\x65\xe9\0", 4, 2, 2, { 0x65e5, 0xe9 }, { 0x65e5, 0xe9 } },
+		/* U+FEFF inside text is a character, not an encoding marker. */
+		{ "embedded U+FEFF", "A\0\xff\xfe" "B\0", 6, 3, 3,
+			{ 'A', 0xfeff, 'B' }, { 'A', 0xfeff, 'B' } },
 		/* Yoshida: U+20BB7 followed by U+7530. */
 		{ "surname", "\x42\xd8\xb7\xdf\x30\x75", 6, 3, 2,
 			{ 0xd842, 0xdfb7, 0x7530 }, { 0x20bb7, 0x7530 } },
@@ -209,7 +212,7 @@ static int test_wide_text(void)
 				out[0] = 0x5a5a;
 				ind = -123;
 				ret = SQLGetData(&stmt, 1, SQL_C_WCHAR, out, sizeof(out), &ind);
-				if (ret != SQL_ERROR || out[0] != 0x5a5a || ind != -123) {
+				if (ret != SQL_ERROR || strcmp(stmt.sqlState, "22018") || out[0] != 0x5a5a || ind != -123) {
 					fprintf(stderr, "Malformed text was accepted: %s, type %d\n", cases[i].name, col.col_type);
 					failed = 1;
 					goto done;
@@ -268,6 +271,24 @@ static int test_wide_text(void)
 			}
 		}
 	}
+	/* The declared inline Memo length excludes row padding. */
+	col.col_type = MDB_MEMO;
+	col.cur_value_len = MDB_MEMO_OVERHEAD + 4;
+	memcpy(mdb.pg_buf + 32 + MDB_MEMO_OVERHEAD, "a\0b\0", 4);
+	mdb_put_int32(mdb.pg_buf, 32, 0x80000000 | 2);
+	stmt.pos = stmt.icol = 0;
+	if (SQLGetData(&stmt, 1, SQL_C_WCHAR, out, sizeof(out), &ind) != SQL_SUCCESS ||
+			ind != sizeof(SQLWCHAR) || out[0] != 'a' || out[1])
+		failed = 1;
+	/* Reject a length beyond the payload and the reserved storage type. */
+	mdb_put_int32(mdb.pg_buf, 32, 0x80000000 | 6);
+	stmt.pos = stmt.icol = 0;
+	if (SQLGetData(&stmt, 1, SQL_C_WCHAR, out, sizeof(out), &ind) != SQL_ERROR)
+		failed = 1;
+	mdb_put_int32(mdb.pg_buf, 32, 0xc0000000 | 4);
+	stmt.pos = stmt.icol = 0;
+	if (SQLGetData(&stmt, 1, SQL_C_WCHAR, out, sizeof(out), &ind) != SQL_ERROR)
+		failed = 1;
 	/* Reject field positions and lengths outside the page buffer. */
 	col.col_type = MDB_TEXT;
 	col.cur_value_start = -1;
@@ -287,6 +308,7 @@ static int test_wide_text(void)
 	if (SQLGetData(&stmt, 1, SQL_C_WCHAR, out, sizeof(out), &ind) != SQL_SUCCESS || ind != 0 || out[0])
 		failed = 1;
 	col.cur_value_len = MDB_MEMO_OVERHEAD - 1;
+	stmt.pos = stmt.icol = 0;
 	if (SQLGetData(&stmt, 1, SQL_C_WCHAR, out, sizeof(out), &ind) != SQL_ERROR)
 		failed = 1;
 	col.cur_value_is_null = 1;
@@ -295,7 +317,22 @@ static int test_wide_text(void)
 	if (SQLGetData(&stmt, 1, SQL_C_WCHAR, out, sizeof(out), &ind) != SQL_SUCCESS ||
 			ind != SQL_NULL_DATA || out[0] != 0x5a5a)
 		failed = 1;
+	/* Zero-length non-text values retain their NULL result. */
+	col.cur_value_is_null = 0;
+	col.cur_value_len = 0;
+	col.col_type = MDB_LONGINT;
+	stmt.pos = stmt.icol = 0;
+	SQLINTEGER integer = 12345;
+	if (SQLGetData(&stmt, 1, SQL_C_SLONG, &integer, sizeof(integer), &ind) != SQL_SUCCESS ||
+			ind != SQL_NULL_DATA || integer != 12345)
+		failed = 1;
+	col.col_type = MDB_OLE;
+	stmt.pos = stmt.icol = 0;
+	if (SQLGetData(&stmt, 1, SQL_C_BINARY, out, sizeof(out), &ind) != SQL_SUCCESS ||
+			ind != SQL_NULL_DATA || out[0] != 0x5a5a)
+		failed = 1;
 done:
+	free(stmt.wide_text);
 	g_ptr_array_free(sql.columns, TRUE);
 	mdb_iconv_close(&mdb);
 	SQLFreeConnect(dbc);
@@ -320,6 +357,23 @@ static int test_ole_fetch(HSTMT hstmt)
 	if (SQLExecDirect(hstmt, (SQLCHAR *)"SELECT Picture FROM Categories WHERE CategoryID = 1", SQL_NTS) != SQL_SUCCESS ||
 			SQLFetch(hstmt) != SQL_SUCCESS)
 		return 1;
+	{
+		struct _hstmt *stmt = (struct _hstmt *)hstmt;
+		MdbSQLColumn *sqlcol = g_ptr_array_index(stmt->sql->columns, 0);
+		MdbColumn raw = *sqlcol->col;
+		char header[MDB_MEMO_OVERHEAD], chunk[MDB_BIND_SIZE];
+		unsigned int bit;
+		memcpy(header, raw.bind_ptr, sizeof(header));
+		raw.bind_ptr = chunk;
+		/* Length bits 28 and 29 do not change multi-page storage. */
+		for (bit = 28; bit <= 29; bit++) {
+			mdb_put_int32(header, 0, (1U << bit) | 10746);
+			if (!mdb_ole_read(stmt->sql->mdb, &raw, header, sizeof(chunk))) {
+				fprintf(stderr, "Large OLE length was treated as a storage flag\n");
+				return 1;
+			}
+		}
+	}
 	/* The Beverages picture contains 10,746 bytes and starts with this OLE header. */
 	if (SQLGetData(hstmt, 1, SQL_C_BINARY, data, sizeof(data), &len) != SQL_SUCCESS ||
 			len != 10746 || memcmp(data, "\x15\x1c\x2f\0", 4)) {
@@ -330,6 +384,162 @@ static int test_ole_fetch(HSTMT hstmt)
 		return 1;
 	SQLFreeStmt(hstmt, SQL_CLOSE);
 	printf("OLE result fetch test passed.\n");
+	return 0;
+}
+
+static int test_type_info_nulls(HSTMT hstmt)
+{
+	static const SQLUSMALLINT columns[] = { 4, 5, 6, 13 };
+	SQLWCHAR data[32];
+	SQLLEN len;
+	size_t i;
+	int wide;
+
+	for (wide = 0; wide < 2; wide++) {
+		SQLFreeStmt(hstmt, SQL_CLOSE);
+		SQLFreeStmt(hstmt, SQL_UNBIND);
+		if (SQLGetTypeInfo(hstmt, SQL_INTEGER) != SQL_SUCCESS || SQLFetch(hstmt) != SQL_SUCCESS)
+			return 1;
+		for (i = 0; i < sizeof(columns) / sizeof(columns[0]); i++) {
+			data[0] = 0x5a5a;
+			if (SQLGetData(hstmt, columns[i], wide ? SQL_C_WCHAR : SQL_C_CHAR,
+					data, sizeof(data), &len) != SQL_SUCCESS || len != SQL_NULL_DATA || data[0] != 0x5a5a) {
+				fprintf(stderr, "Type metadata column %u did not return NULL\n", columns[i]);
+				return 1;
+			}
+		}
+	}
+	SQLFreeStmt(hstmt, SQL_CLOSE);
+	printf("Type metadata NULL test passed.\n");
+	return 0;
+}
+
+static int test_fetch_text_rows(HSTMT hstmt)
+{
+	static const char *values[] = { NULL, "", "abcdef", "xy" };
+	struct _hstmt *stmt = (struct _hstmt *)hstmt;
+	MdbSQL *sql = stmt->sql;
+	MdbHandle *mdb = sql->mdb;
+	SQLWCHAR data[32];
+	SQLLEN len;
+	int extended, bound, wide;
+	size_t row, i;
+
+	for (extended = 0; extended < 2; extended++) {
+		for (bound = 0; bound < 2; bound++) {
+			for (wide = 0; wide < 2; wide++) {
+				MdbTableDef *table;
+				SQLSMALLINT target = wide ? SQL_C_WCHAR : SQL_C_CHAR;
+				size_t width = wide ? sizeof(SQLWCHAR) : 1;
+				SQLFreeStmt(hstmt, SQL_CLOSE);
+				SQLFreeStmt(hstmt, SQL_UNBIND);
+				mdb_sql_reset(sql);
+				table = mdb_create_temp_table(mdb, "#fetch_text");
+				mdb_sql_add_temp_col(sql, table, 0, "sample", MDB_TEXT, 30, 0);
+				mdb_temp_columns_end(table);
+				for (row = 0; row < sizeof(values) / sizeof(values[0]); row++) {
+					MdbField field;
+					char text[64];
+					unsigned char record[MDB_PGSIZE];
+					int size = values[row] ? mdb_ascii2unicode(mdb, values[row], 0, text, sizeof(text)) : 0;
+					mdb_fill_temp_field(&field, values[row] ? text : NULL, size, 0, 0, 0, 0);
+					size = mdb_pack_row(table, record, 1, &field);
+					mdb_add_row_to_pg(table, record, size);
+					table->num_rows++;
+				}
+				sql->cur_table = table;
+				if (bound && SQLBindCol(hstmt, 1, target, data, sizeof(data), &len) != SQL_SUCCESS)
+					return 1;
+				for (row = 0; row < sizeof(values) / sizeof(values[0]); row++) {
+					data[0] = 0x5a5a;
+					if ((extended ? SQLExtendedFetch(hstmt, SQL_FETCH_NEXT, 0, NULL, NULL) : SQLFetch(hstmt)) != SQL_SUCCESS)
+						return 1;
+					/* Abandon a partial value before fetching the last row. */
+					if (!bound && row == 2) {
+						if (SQLGetData(hstmt, 1, target, data, 2 * width, &len) != SQL_SUCCESS_WITH_INFO ||
+								len != 6 * (SQLLEN)width || (wide ? data[0] : ((SQLCHAR *)data)[0]) != 'a')
+							return 1;
+						continue;
+					}
+					if (!bound && SQLGetData(hstmt, 1, target, data, sizeof(data), &len) != SQL_SUCCESS)
+						return 1;
+					if (!values[row]) {
+						if (len != SQL_NULL_DATA || data[0] != 0x5a5a)
+							return 1;
+					} else {
+						if (len != (SQLLEN)(strlen(values[row]) * width))
+							return 1;
+						for (i = 0; i <= strlen(values[row]); i++) {
+							if ((wide ? data[i] : ((SQLCHAR *)data)[i]) != (unsigned char)values[row][i])
+								return 1;
+						}
+					}
+				}
+				if ((extended ? SQLExtendedFetch(hstmt, SQL_FETCH_NEXT, 0, NULL, NULL) : SQLFetch(hstmt)) != SQL_NO_DATA)
+					return 1;
+			}
+		}
+	}
+	SQLFreeStmt(hstmt, SQL_CLOSE);
+	printf("Text row fetch test passed.\n");
+	return 0;
+}
+
+static int test_getdata_sequence(HSTMT hstmt)
+{
+	static const char expected[] = "peedy Express";
+	static const struct {
+		SQLSMALLINT target;
+		const char *text;
+		SQLLEN remaining;
+	} parts[] = {
+		{ SQL_C_DEFAULT, "Spe", 14 },
+		{ SQL_C_CHAR, "edy", 11 },
+		{ SQL_C_DEFAULT, " Express", 8 }
+	};
+	SQLWCHAR data[32];
+	SQLLEN len;
+	int wide;
+	size_t i;
+
+	for (wide = 0; wide < 2; wide++) {
+		SQLSMALLINT target = wide ? SQL_C_WCHAR : SQL_C_CHAR;
+		SQLSMALLINT other = wide ? SQL_C_CHAR : SQL_C_WCHAR;
+		size_t width = wide ? sizeof(SQLWCHAR) : 1;
+		SQLFreeStmt(hstmt, SQL_CLOSE);
+		SQLFreeStmt(hstmt, SQL_UNBIND);
+		if (SQLExecDirect(hstmt, (SQLCHAR *)"SELECT CompanyName FROM Shippers WHERE ShipperID = 1", SQL_NTS) != SQL_SUCCESS ||
+				SQLFetch(hstmt) != SQL_SUCCESS)
+			return 1;
+		if (SQLGetData(hstmt, 1, other, data, 0, &len) != SQL_SUCCESS_WITH_INFO ||
+				SQLGetData(hstmt, 1, target, data, 2 * width, &len) != SQL_SUCCESS_WITH_INFO)
+			return 1;
+		data[0] = 0x5a5a;
+		if (SQLGetData(hstmt, 1, other, data, sizeof(data), &len) != SQL_ERROR ||
+				strcmp(((struct _hstmt *)hstmt)->sqlState, "07006") || data[0] != 0x5a5a)
+			return 1;
+		if (SQLGetData(hstmt, 1, target, data, sizeof(data), &len) != SQL_SUCCESS ||
+				len != (SQLLEN)(strlen(expected) * width))
+			return 1;
+		for (i = 0; i < sizeof(expected); i++) {
+			if ((wide ? data[i] : ((SQLCHAR *)data)[i]) != (unsigned char)expected[i])
+				return 1;
+		}
+		if (SQLGetData(hstmt, 1, other, data, sizeof(data), &len) != SQL_NO_DATA)
+			return 1;
+	}
+	SQLFreeStmt(hstmt, SQL_CLOSE);
+	if (SQLExecDirect(hstmt, (SQLCHAR *)"SELECT CompanyName FROM Shippers WHERE ShipperID = 1", SQL_NTS) != SQL_SUCCESS ||
+			SQLFetch(hstmt) != SQL_SUCCESS)
+		return 1;
+	for (i = 0; i < sizeof(parts) / sizeof(parts[0]); i++) {
+		SQLRETURN ret = SQLGetData(hstmt, 1, parts[i].target, data, i < 2 ? 4 : sizeof(data), &len);
+		if (ret != (i < 2 ? SQL_SUCCESS_WITH_INFO : SQL_SUCCESS) ||
+				len != parts[i].remaining || strcmp((char *)data, parts[i].text))
+			return 1;
+	}
+	SQLFreeStmt(hstmt, SQL_CLOSE);
+	printf("SQLGetData sequence test passed.\n");
 	return 0;
 }
 
@@ -1238,6 +1448,12 @@ int i;
 	if (test_params(hdbc, hstmt))
 		return 1;
 	if (test_ole_fetch(hstmt))
+		return 1;
+	if (test_type_info_nulls(hstmt))
+		return 1;
+	if (test_fetch_text_rows(hstmt))
+		return 1;
+	if (test_getdata_sequence(hstmt))
 		return 1;
 
 	return 0;
