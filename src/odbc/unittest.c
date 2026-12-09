@@ -41,6 +41,15 @@ HENV        henv;
 HDBC        hdbc;
 SQLHSTMT    hstmt;
 
+static int set_charset(const char *value)
+{
+#ifdef _WIN32
+	return _putenv_s("MDBICONV", value ? value : "");
+#else
+	return value ? setenv("MDBICONV", value, 1) : unsetenv("MDBICONV");
+#endif
+}
+
 static int test_unicode_conversion(void)
 {
 #ifdef HAVE_ICONV
@@ -77,7 +86,10 @@ static int test_unicode_conversion(void)
 	file.jet_version = MDB_VER_JET4;
 	mdb.f = &file;
 	for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
-		setenv("MDBICONV", cases[i].charset, 1);
+		if (set_charset(cases[i].charset)) {
+			failed = 1;
+			break;
+		}
 		mdb_iconv_init(&mdb);
 		if (mdb.iconv_in == (iconv_t)-1 || mdb.iconv_out == (iconv_t)-1) {
 			fprintf(stderr, "%s: cannot open text converter\n", cases[i].name);
@@ -99,10 +111,10 @@ static int test_unicode_conversion(void)
 		mdb_iconv_close(&mdb);
 	}
 	if (saved_charset) {
-		setenv("MDBICONV", saved_charset, 1);
+		set_charset(saved_charset);
 		free(saved_charset);
 	} else {
-		unsetenv("MDBICONV");
+		set_charset(NULL);
 	}
 	if (failed)
 		return 1;
@@ -178,7 +190,8 @@ static int test_wide_text(void)
 	if (SQLAllocEnv(&env) != SQL_SUCCESS || SQLAllocConnect(env, &dbc) != SQL_SUCCESS)
 		return 1;
 	/* Wide fetches must not pass through the client's ASCII charset. */
-	setenv("MDBICONV", "ASCII", 1);
+	if (set_charset("ASCII"))
+		return 1;
 	file.jet_version = MDB_VER_JET4;
 	mdb.f = &file;
 	mdb.bind_size = MDB_BIND_SIZE;
@@ -338,10 +351,10 @@ done:
 	SQLFreeConnect(dbc);
 	SQLFreeEnv(env);
 	if (saved_charset) {
-		setenv("MDBICONV", saved_charset, 1);
+		set_charset(saved_charset);
 		free(saved_charset);
 	} else {
-		unsetenv("MDBICONV");
+		set_charset(NULL);
 	}
 	if (!failed)
 		printf("Wide text fetch test passed.\n");
@@ -1284,7 +1297,7 @@ int i;
 			  
 	if (retcode == SQL_SUCCESS || retcode == SQL_SUCCESS_WITH_INFO) 
 	{
-		long id_value;
+		SQLINTEGER id_value;
 		UCHAR  szCol1[60];
 		SQLLEN length;
 
@@ -1346,7 +1359,7 @@ int i;
 		while ((retcode = SQLFetch(hstmt)) == SQL_SUCCESS)
 		{
 			i++;
-			printf("%d: id = %ld  szCol1 = %s (%d)\n", i, id_value, szCol1, (int)length);
+			printf("%d: id = %ld  szCol1 = %s (%d)\n", i, (long)id_value, szCol1, (int)length);
 		}
 		if (retcode != SQL_NO_DATA_FOUND)
 		{
