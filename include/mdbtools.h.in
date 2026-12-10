@@ -24,13 +24,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <fcntl.h>
 #ifdef _MSC_VER
 #include <io.h>
 #include <malloc.h>
-#include <stdint.h>
 #ifndef _SSIZE_T_DEFINED
 #define _SSIZE_T_DEFINED
 typedef intptr_t ssize_t;
