@@ -732,8 +732,10 @@ void mdb_iconv_init(MdbHandle *mdb);
 void mdb_iconv_close(MdbHandle *mdb);
 const char* mdb_target_charset(MdbHandle *mdb);
 const char* mdb_iconv_name_from_code_page(int code_page);
+#if MDBTOOLS_H_HAVE_ICONV_H
 size_t mdb_iconv_to_utf8(MdbHandle *mdb, iconv_t converter, unsigned int code_page,
                        const char *src, size_t slen, char *dest, size_t dlen);
+#endif
 
 /** @}*/
 
